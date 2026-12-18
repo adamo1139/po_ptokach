@@ -99,3 +99,15 @@ roughly 90 GB per checkpoint, every six rounds by default, with no pruning.
 Reserve at least 320 GB on the training host. Only directories with a
 `complete` marker can be resumed. Use a fresh output directory for each resume.
 The final weights and tokenizer stay local under `final/`.
+
+## Weights & Biases
+
+Run `wandb login` on the training host or set `WANDB_API_KEY` in the environment.
+Rank zero logs one run to `zakrecona_sroka` under the default account or
+`WANDB_ENTITY`. Benchmarks get separate runs. Each local update records rank
+zero loss and gradient norm, LR, reasoning weight and aggregate token counts.
+At each outer update, `round/loss` is the weighted loss summed across all
+workers divided by the round's total target count. Throughput includes outer
+synchronization and excludes checkpoint writes. Resume reads `wandb_id` from
+the checkpoint to continue the online run. Use `WANDB_MODE=offline` to queue
+logs on disk when the training host lacks network access.

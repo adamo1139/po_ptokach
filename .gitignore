@@ -7,3 +7,4 @@ pool/
 runs/
 model/
 *.egg-info/
+wandb/

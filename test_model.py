@@ -167,3 +167,24 @@ class ResumeTest(unittest.TestCase):
                 sync.sync()
             for a, b in zip(outer.chunks(), resumed.chunks(), strict=True):
                 torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+class TrackingTest(unittest.TestCase):
+    def test_tracking(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from train import start_tracking
+
+        with tempfile.TemporaryDirectory() as d, patch("wandb.init") as init:
+            folder = Path(d)
+            (folder / "wandb_id").write_text("previous")
+            self.assertIsNone(start_tracking(1, {}, folder))
+            init.assert_not_called()
+            start_tracking(0, {}, folder)
+            self.assertEqual(init.call_args.kwargs["project"], "zakrecona_sroka")
+            self.assertEqual(init.call_args.kwargs["id"], "previous")
+            self.assertEqual(init.call_args.kwargs["resume"], "allow")
+            start_tracking(0, {}, folder, 64)
+            self.assertIsNone(init.call_args.kwargs["id"])
+            self.assertEqual(init.call_args.kwargs["job_type"], "benchmark")

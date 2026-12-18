@@ -12,14 +12,40 @@ import torch.distributed as dist
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from muloco import Local, Outer
 from network import backward, forward, isolate_convolutions
-from packed import Packed, WORKERS, SYNC, STAGES, schedule
+from packed import CONTEXT, Packed, WORKERS, SYNC, STAGES, schedule
 from prepare import MODEL
 
 
-def save(folder, model, inner, outer, step, settings):
+def start_tracking(rank, settings, resume=None, benchmark=0):
+    if rank != 0:
+        return None
+    import wandb
+
+    prior = resume / "wandb_id" if resume and not benchmark else None
+    run_id = prior.read_text().strip() if prior and prior.exists() else None
+    return wandb.init(
+        project="zakrecona_sroka",
+        job_type="benchmark" if benchmark else "train",
+        config=dict(
+            **settings,
+            workers=WORKERS,
+            context=CONTEXT,
+            sync_interval=SYNC,
+            stages=STAGES,
+            optimizer="MuLoCo",
+            benchmark_steps=benchmark,
+        ),
+        id=run_id,
+        resume="allow" if run_id else None,
+    )
+
+
+def save(folder, model, inner, outer, step, settings, run=None):
     folder.mkdir(exist_ok=True, parents=True)
     if outer.rank == 0:
         model.save_pretrained(folder / "model")
+        if run is not None and run.id:
+            (folder / "wandb_id").write_text(run.id)
     tmp = folder / f"rank-{outer.rank}.tmp"
     torch.save(
         dict(
@@ -127,6 +153,9 @@ def main():
     outer = Outer(inner, rank, WORKERS)
     start = restore(args.resume, inner, outer, settings) if args.resume else 0
     steps = sum(r for _, r, _ in STAGES) * SYNC
+    run = start_tracking(rank, settings, args.resume, args.benchmark)
+    round_loss = torch.zeros((), device="cuda", dtype=torch.float64)
+    tokens_seen = 0
     if outer.world > 1:
         dist.barrier()
     torch.cuda.synchronize()
@@ -134,9 +163,10 @@ def main():
     consumed = 0
     trial = args.benchmark
     for step, weight, blocks in schedule(rank):
+        count = sum(n for _, n in blocks)
+        tokens_seen += count * WORKERS
         if step <= start:
             continue
-        count = sum(n for _, n in blocks)
         consumed += count * WORKERS
         total = torch.zeros((), device="cuda")
         for offset, n in blocks:
@@ -148,6 +178,17 @@ def main():
             0.55 + 0.45 * math.cos(math.pi * max(0, step - 32) / (steps - 32))
         )
         inner.step(args.lr * scale)
+        round_loss.add_(total.double(), alpha=count)
+        metrics = {}
+        if run is not None:
+            metrics = {
+                "train/rank0_loss": total.item(),
+                "train/rank0_grad_norm": norm.item(),
+                "train/lr": args.lr * scale,
+                "train/tokens": tokens_seen,
+                "train/batch_tokens": count * WORKERS,
+                "train/reasoning_weight": weight,
+            }
         if rank == 0:
             print(
                 f"{step}/{steps} local_loss={total.item():.5f} grad_norm={norm.item():.4f}",
@@ -160,26 +201,32 @@ def main():
             outer.sync(args.outer_lr, args.momentum)
             torch.cuda.synchronize()
             elapsed = time.monotonic() - begin
+            dist.reduce(round_loss, dst=0)
             if rank == 0:
-                print(
-                    json.dumps(
-                        dict(
-                            step=step,
-                            local_seconds=local,
-                            sync_seconds=elapsed - local,
-                            tokens=consumed,
-                            tokens_s=consumed / elapsed,
-                            peak_GiB=torch.cuda.max_memory_allocated() / 2**30,
-                        )
-                    ),
-                    flush=True,
+                summary = dict(
+                    local_seconds=local,
+                    sync_seconds=elapsed - local,
+                    tokens=consumed,
+                    tokens_s=consumed / elapsed,
+                    rank0_peak_GiB=torch.cuda.max_memory_allocated() / 2**30,
+                    loss=round_loss.item() / consumed,
                 )
+                print(json.dumps(dict(step=step, **summary)), flush=True)
+                metrics.update({f"round/{k}": v for k, v in summary.items()})
+                run.log(metrics, step=step)
+            round_loss.zero_()
             if trial and step - start >= trial:
                 break
             if not trial and step // SYNC % args.save_rounds == 0:
-                save(args.out / f"step-{step}", model, inner, outer, step, settings)
+                save(
+                    args.out / f"step-{step}", model, inner, outer, step, settings, run
+                )
             begin = time.monotonic()
             consumed = 0
+        elif run is not None:
+            run.log(metrics, step=step)
+    if run is not None:
+        run.finish()
     if not trial and rank == 0:
         model.config.use_cache = True
         model.save_pretrained(args.out / "final")

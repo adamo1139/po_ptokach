@@ -4,3 +4,4 @@ huggingface_hub>=1.31
 accelerate>=1.15
 ijson>=3.3
 numpy
+wandb==0.31.3
