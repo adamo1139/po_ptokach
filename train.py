@@ -13,7 +13,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from muloco import Local, Outer
 from network import backward, forward, isolate_convolutions
 from packed import CONTEXT, Packed, WORKERS, SYNC, STAGES, schedule
-from prepare import MODEL
+from prepare import FILTER, MODEL
 
 
 def start_tracking(rank, settings, resume=None, benchmark=0):
@@ -125,12 +125,15 @@ def main():
     data = Packed(args.data)
     meta = data.meta
     if (
-        meta["model"] != MODEL
+        meta.get("conversation_filter") != FILTER
+        or meta["model"] != MODEL
         or meta["tokenizer"] != MODEL
         or meta["model_revision"] != meta["tokenizer_revision"]
         or meta["tokens"] != 10**9
     ):
-        raise ValueError("Expected 1B targets with matching LFM3 base revision")
+        raise ValueError(
+            "Expected 1B LFM3 Base targets with reasoning on every assistant turn"
+        )
     if args.resume and not (args.resume / "complete").exists():
         raise ValueError("Incomplete checkpoint")
     if not args.benchmark and not args.resume and args.out.exists():

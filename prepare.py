@@ -17,21 +17,35 @@ MODEL = "LiquidAI/LFM3-1.7B-Base"
 START, END = "\ue000TRACE_START\ue000", "\ue000TRACE_END\ue000"
 
 
-def encode(tokenizer, row):
+FILTER = "reasoning_every_assistant_v1"
+
+
+def marked_messages(row):
+    """Reject the entire dialog if any assistant turn lacks a trace."""
     messages = []
+    assistants = 0
     for turn in row["conversations"]:
         msg = dict(turn)
         if msg["role"] == "assistant":
+            assistants += 1
             trace = msg.get("reasoning_content")
-            body = msg.get("content") or ""
-            if not trace and body.lstrip().startswith("<think>"):
+            if not isinstance(trace, str) or not trace.strip():
+                body = msg.get("content")
+                if not isinstance(body, str) or not body.lstrip().startswith("<think>"):
+                    return None
                 trace, sep, body = body.lstrip()[7:].partition("</think>")
-                if not sep:
-                    raise ValueError("Unterminated inline reasoning")
+                if not sep or not trace.strip():
+                    return None
                 msg["content"] = body
-            if trace:
-                msg["reasoning_content"] = START + trace + END
+            msg["reasoning_content"] = START + trace + END
         messages.append(msg)
+    return messages if assistants else None
+
+
+def encode(tokenizer, row):
+    messages = marked_messages(row)
+    if messages is None:
+        raise ValueError("Missing reasoning on an assistant turn")
     rendered = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=False, preserve_thinking=True
     )
@@ -69,7 +83,7 @@ def sample_shard(stream, dest, seed, fraction):
     tmp = dest.with_suffix(".partial")
     with tmp.open("wb") as out:
         for row in ijson.items(stream, "item", use_float=True):
-            if rng.random() < fraction:
+            if rng.random() < fraction and marked_messages(row) is not None:
                 raw = zlib.compress(json.dumps(row, ensure_ascii=False).encode(), 1)
                 out.write(struct.pack("<I", len(raw)))
                 out.write(raw)
@@ -92,7 +106,7 @@ def shuffled(paths, seed):
 
 
 def pack(rows, tokenizer, dest, budget):
-    count = traces = dialogs = reasoning = 0
+    count = dialogs = reasoning = 0
     offsets = []
     with (
         (dest / "tokens.bin").open("wb") as ids,
@@ -102,13 +116,15 @@ def pack(rows, tokenizer, dest, budget):
             x, m = encode(tokenizer, row)
             if not len(x):
                 raise ValueError("Empty tokenized conversation")
-            offsets.append(count)
             n = min(len(x), budget - count)
+            # Do not let the last cut add an entirely prompt-only example.
+            if not m[:n].any():
+                continue
+            offsets.append(count)
             ids.write(x[:n].tobytes())
             mask.write(m[:n].tobytes())
             count += n
             dialogs += 1
-            traces += int(m[:n].any())
             reasoning += int(m[:n].sum())
             if dialogs % 1000 == 0:
                 print(dialogs, count, flush=True)
@@ -118,7 +134,8 @@ def pack(rows, tokenizer, dest, budget):
                     tokens=count,
                     reasoning_tokens=reasoning,
                     dialogs=dialogs,
-                    dialogs_with_reasoning=traces,
+                    dialogs_with_reasoning=dialogs,
+                    conversation_filter=FILTER,
                 )
     raise ValueError(f"Only {count} tokens available. Increase --fraction.")
 
@@ -159,7 +176,7 @@ def main():
     )
     if not shards:
         raise ValueError("Missing raw JSON shards")
-    pool = Path("pool") / f"{info.sha}-{a.seed}-{a.fraction}"
+    pool = Path("pool") / FILTER / f"{info.sha}-{a.seed}-{a.fraction}"
     pool.mkdir(parents=True, exist_ok=True)
     fs = HfFileSystem()
     paths = []
@@ -174,8 +191,6 @@ def main():
                 sample_shard(stream, path, f"{a.seed}/{name}", a.fraction)
     a.out.mkdir(parents=True, exist_ok=False)
     stats = pack(shuffled(paths, a.seed), tok, a.out, a.tokens)
-    if a.tokens >= 10**9 and not 0 < stats["dialogs_with_reasoning"] < stats["dialogs"]:
-        raise ValueError("Expected both types of conversation")
     stats.update(
         source=SOURCE,
         source_revision=info.sha,

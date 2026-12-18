@@ -8,7 +8,7 @@ import numpy as np
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from prepare import encode, sample_shard, shuffled, pack
+from prepare import FILTER, marked_messages, encode, sample_shard, shuffled, pack
 from probe import budget
 
 
@@ -35,6 +35,24 @@ class DataTest(unittest.TestCase):
         self.assertEqual(mask.sum(), 2)
         self.assertEqual((ids == 2).sum(), 2)
 
+    def test_reject_entire_dialog(self):
+        for bad in [
+            {"content": "reply"},
+            {"content": "reply", "reasoning_content": "  \n"},
+            {"content": "<think>  </think>reply"},
+            {"content": "<think>unfinished"},
+            {"content": "reply", "reasoning_content": None},
+        ]:
+            for index in (1, 3):
+                with self.subTest(bad=bad, index=index):
+                    turns = self.row["conversations"].copy()
+                    turns[index] = dict(bad, role="assistant")
+                    self.assertIsNone(marked_messages({"conversations": turns}))
+        self.assertIsNone(
+            marked_messages({"conversations": self.row["conversations"][:1]})
+        )
+        self.assertIsNone(marked_messages({"conversations": []}))
+
     def test_shuffle_and_pack(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "shard"
@@ -44,11 +62,12 @@ class DataTest(unittest.TestCase):
             ]
             sample_shard(io.BytesIO(json.dumps(rows).encode()), path, 42, 1)
             first = list(shuffled([path], 42))
-            self.assertCountEqual(first, rows)
+            self.assertEqual(first, [self.row])
             self.assertEqual(first, list(shuffled([path], 42)))
-            n = sum(len(encode(self.tok, r)[0]) for r in rows) - 1
+            n = sum(len(encode(self.tok, r)[0]) for r in first) - 1
             stats = pack(first, self.tok, Path(d), n)
             self.assertEqual(stats["reasoning_tokens"], 2)
+            self.assertEqual(stats["conversation_filter"], FILTER)
             self.assertEqual(np.fromfile(Path(d) / "tokens.bin", "<u4").size, n)
             self.assertEqual((Path(d) / "reasoning.bin").stat().st_size, n)
 
@@ -80,7 +99,7 @@ class DataTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             stats = pack(
-                [self.row] * 2, self.tok, root, len(encode(self.tok, self.row)[0]) + 4
+                [self.row] * 2, self.tok, root, len(encode(self.tok, self.row)[0]) * 2
             )
             (root / "manifest.json").write_text(json.dumps(dict(stats, eos=42)))
             data = Packed(root)

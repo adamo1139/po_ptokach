@@ -29,7 +29,11 @@ raw download even though it streams. Independently retain 1/8 of conversations
 on disk, then shuffle the retained rows and stop at exactly 1B target tokens.
 The compressed pool resumes by shard. If the pool is too small, increase
 `--fraction` and choose a fresh `--out`. The output is about 5 GB.
-The sampler keeps both kinds of conversations without imposing a ratio.
+Keep only conversations with at least one assistant turn and nonblank reasoning
+on **every** assistant turn. Accept `reasoning_content` or a leading, closed
+`<think>...</think>` block. A missing trace rejects the whole conversation.
+System, user and tool messages do not need traces. The trainer checks the
+filter version recorded in the manifest.
 The manifest pins both upstream revisions. Inspect counts before uploading.
 The [dataset terms](DATASET.md) include a noncommercial restriction.
 
