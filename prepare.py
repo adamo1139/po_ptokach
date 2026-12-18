@@ -1,0 +1,200 @@
+"""Stream the raw Step shards, then permute a uniform subset on disk."""
+
+import argparse
+import hashlib
+import json
+import random
+import re
+import struct
+import zlib
+from pathlib import Path
+
+import ijson
+import numpy as np
+
+SOURCE = "stepfun-ai/Step-3.5-Flash-SFT"
+MODEL = "LiquidAI/LFM3-1.7B-Base"
+START, END = "\ue000TRACE_START\ue000", "\ue000TRACE_END\ue000"
+
+
+def encode(tokenizer, row):
+    messages = []
+    for turn in row["conversations"]:
+        msg = dict(turn)
+        if msg["role"] == "assistant":
+            trace = msg.get("reasoning_content")
+            body = msg.get("content") or ""
+            if not trace and body.lstrip().startswith("<think>"):
+                trace, sep, body = body.lstrip()[7:].partition("</think>")
+                if not sep:
+                    raise ValueError("Unterminated inline reasoning")
+                msg["content"] = body
+            if trace:
+                msg["reasoning_content"] = START + trace + END
+        messages.append(msg)
+    rendered = tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=False, preserve_thinking=True
+    )
+    spans = []
+    removed = 0
+    for m in re.finditer(START + "(.*?)" + END, rendered, re.S):
+        start = m.start() - removed
+        spans.append((start, start + len(m[1])))
+        removed += len(START) + len(END)
+    expected = sum(
+        bool(t.get("reasoning_content")) for t in messages if t["role"] == "assistant"
+    )
+    if (
+        len(spans) != expected
+        or rendered.count(START) != expected
+        or rendered.count(END) != expected
+    ):
+        raise ValueError("Template lost reasoning or marker collision")
+    text = rendered.replace(START, "").replace(END, "")
+    encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    ids = np.asarray(encoded["input_ids"], dtype="<u4")
+    mask = np.zeros(len(ids), dtype=np.uint8)
+    if spans:
+        left, right = np.asarray(encoded["offset_mapping"]).T
+        for a, b in spans:
+            selected = (right > a) & (left < b)
+            if not selected.any():
+                raise ValueError("Reasoning has no mapped tokens")
+            mask[selected] = 1
+    return ids, mask
+
+
+def sample_shard(stream, dest, seed, fraction):
+    rng = random.Random(seed)
+    tmp = dest.with_suffix(".partial")
+    with tmp.open("wb") as out:
+        for row in ijson.items(stream, "item", use_float=True):
+            if rng.random() < fraction:
+                raw = zlib.compress(json.dumps(row, ensure_ascii=False).encode(), 1)
+                out.write(struct.pack("<I", len(raw)))
+                out.write(raw)
+    tmp.replace(dest)
+
+
+def shuffled(paths, seed):
+    index = []
+    for path in paths:
+        with path.open("rb") as f:
+            while header := f.read(4):
+                (size,) = struct.unpack("<I", header)
+                index.append((path, f.tell(), size))
+                f.seek(size, 1)
+    random.Random(seed).shuffle(index)
+    for path, pos, size in index:
+        with path.open("rb") as f:
+            f.seek(pos)
+            yield json.loads(zlib.decompress(f.read(size)))
+
+
+def pack(rows, tokenizer, dest, budget):
+    count = traces = dialogs = reasoning = 0
+    offsets = []
+    with (
+        (dest / "tokens.bin").open("wb") as ids,
+        (dest / "reasoning.bin").open("wb") as mask,
+    ):
+        for row in rows:
+            x, m = encode(tokenizer, row)
+            if not len(x):
+                raise ValueError("Empty tokenized conversation")
+            offsets.append(count)
+            n = min(len(x), budget - count)
+            ids.write(x[:n].tobytes())
+            mask.write(m[:n].tobytes())
+            count += n
+            dialogs += 1
+            traces += int(m[:n].any())
+            reasoning += int(m[:n].sum())
+            if dialogs % 1000 == 0:
+                print(dialogs, count, flush=True)
+            if count == budget:
+                np.asarray(offsets, dtype="<u8").tofile(dest / "starts.bin")
+                return dict(
+                    tokens=count,
+                    reasoning_tokens=reasoning,
+                    dialogs=dialogs,
+                    dialogs_with_reasoning=traces,
+                )
+    raise ValueError(f"Only {count} tokens available. Increase --fraction.")
+
+
+def main():
+    from huggingface_hub import HfApi, HfFileSystem
+    from transformers import AutoTokenizer
+
+    p = argparse.ArgumentParser()
+    p.add_argument("--tokens", type=int, default=10**9)
+    p.add_argument("--fraction", type=float, default=0.125)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--out", type=Path, default=Path("data"))
+    p.add_argument("--revision", default="main")
+    p.add_argument("--source-revision", default="main")
+    a = p.parse_args()
+    if not 0 < a.fraction <= 1 or a.tokens <= 0:
+        p.error("Invalid fraction or token budget")
+    api = HfApi()
+    model_sha = api.model_info(MODEL, revision=a.revision).sha
+    tok = AutoTokenizer.from_pretrained(MODEL, revision=model_sha)
+    if not tok.is_fast or tok.eos_token_id is None:
+        raise ValueError("Need a fast tokenizer with EOS")
+    encode(
+        tok,
+        {
+            "conversations": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "reasoning_content": "test", "content": "Hello"},
+            ]
+        },
+    )
+    info = api.dataset_info(SOURCE, revision=a.source_revision)
+    shards = sorted(
+        s.rfilename
+        for s in info.siblings
+        if s.rfilename.startswith("json/") and s.rfilename.endswith(".json")
+    )
+    if not shards:
+        raise ValueError("Missing raw JSON shards")
+    pool = Path("pool") / f"{info.sha}-{a.seed}-{a.fraction}"
+    pool.mkdir(parents=True, exist_ok=True)
+    fs = HfFileSystem()
+    paths = []
+    for i, name in enumerate(shards):
+        path = pool / f"{i}.dat"
+        paths.append(path)
+        if not path.exists():
+            print(i + 1, len(shards), name, flush=True)
+            with fs.open(
+                f"datasets/{SOURCE}@{info.sha}/{name}", "rb", block_size=16 << 20
+            ) as stream:
+                sample_shard(stream, path, f"{a.seed}/{name}", a.fraction)
+    a.out.mkdir(parents=True, exist_ok=False)
+    stats = pack(shuffled(paths, a.seed), tok, a.out, a.tokens)
+    if a.tokens >= 10**9 and not 0 < stats["dialogs_with_reasoning"] < stats["dialogs"]:
+        raise ValueError("Expected both types of conversation")
+    stats.update(
+        source=SOURCE,
+        source_revision=info.sha,
+        seed=a.seed,
+        fraction=a.fraction,
+        model=MODEL,
+        model_revision=model_sha,
+        tokenizer=MODEL,
+        tokenizer_revision=model_sha,
+        eos=tok.eos_token_id,
+    )
+    stats["sha256"] = {}
+    for path in a.out.glob("*.bin"):
+        with path.open("rb") as f:
+            stats["sha256"][path.name] = hashlib.file_digest(f, "sha256").hexdigest()
+    (a.out / "README.md").write_text(Path(__file__).with_name("DATASET.md").read_text())
+    (a.out / "manifest.json").write_text(json.dumps(stats, indent=2))
+    print(stats)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,77 @@
+"""One independent worker per GPU. Global counts refer to tokens consumed."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+CONTEXT = 16384
+WORKERS = 8
+SYNC = 64
+STAGES = ((700_000_000, 12, 1.0), (300_000_000, 6, 0.05))
+
+
+def schedule(rank):
+    """Yield (step, reasoning weight, [(target start, length), ...])."""
+    if not 0 <= rank < WORKERS:
+        raise ValueError(rank)
+    base = step = 0
+    for tokens, rounds, weight in STAGES:
+        per_worker = tokens // WORKERS
+        packs = (per_worker + CONTEXT - 1) // CONTEXT
+        steps = rounds * SYNC
+        for i in range(steps):
+            batch = []
+            for j in range(i * packs // steps, (i + 1) * packs // steps):
+                length = min(CONTEXT, per_worker - j * CONTEXT)
+                start = base + j * CONTEXT * WORKERS + rank * length
+                batch.append((start, length))
+            step += 1
+            yield step, weight, batch
+        base += tokens
+
+
+class Packed:
+    def __init__(self, path):
+        path = Path(path)
+        self.meta = json.loads((path / "manifest.json").read_text())
+        self.tokens = np.memmap(path / "tokens.bin", mode="r", dtype="<u4")
+        self.reasoning = np.memmap(path / "reasoning.bin", mode="r", dtype="u1")
+        self.starts = np.memmap(path / "starts.bin", mode="r", dtype="<u8")
+        if (
+            len(self.tokens) != self.meta["tokens"]
+            or len(self.reasoning) != len(self.tokens)
+            or self.starts[0] != 0
+        ):
+            raise ValueError("Mismatched dataset files")
+
+    def block(self, start, n, weight):
+        if not (0 < n <= CONTEXT and 0 <= start <= len(self.tokens) - n):
+            raise ValueError((start, n))
+        stop = start + n
+        lo, hi = self.starts.searchsorted([start, stop])
+        boundaries = (self.starts[lo:hi] - start).astype(np.int32)
+        new = np.zeros(n, dtype=bool)
+        new[boundaries] = True
+        labels = self.tokens[start:stop].astype(np.int64)
+        inputs = np.roll(labels, 1)
+        if not new[0]:
+            inputs[0] = self.tokens[start - 1]
+        # An EOS prefix predicts the first token of each independent dialog.
+        inputs[new] = self.meta["eos"]
+        new[0] = True
+        pos = np.arange(n)
+        pos -= np.maximum.accumulate(np.where(new, pos, 0))
+        seq = new.cumsum(dtype=np.int32) - 1
+        weights = np.where(self.reasoning[start:stop], weight, 1.0).astype(np.float32)
+        return {
+            key: torch.from_numpy(value).unsqueeze(0)
+            for key, value in dict(
+                input_ids=inputs,
+                labels=labels,
+                position_ids=pos,
+                seq_idx=seq,
+                weights=weights,
+            ).items()
+        }

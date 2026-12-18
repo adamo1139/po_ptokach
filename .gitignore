@@ -1,0 +1,9 @@
+.history/
+.venv/
+__pycache__/
+.ruff_cache/
+data/
+pool/
+runs/
+model/
+*.egg-info/

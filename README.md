@@ -1,0 +1,101 @@
+# po_ptokach
+
+Full-parameter fine-tuning of [LiquidAI/LFM3-1.7B-Base](https://huggingface.co/LiquidAI/LFM3-1.7B-Base)
+on a random sample from [Step-3.5-Flash-SFT](https://huggingface.co/datasets/stepfun-ai/Step-3.5-Flash-SFT).
+Experimental PyTorch implementation of [MuLoCo](https://github.com/facebookresearch/MuLoCo).
+Transformers supplies the model and tokenizer. There is no HF Trainer or DDP.
+
+## Setup
+
+Use a separate environment on each machine. Python 3.11 and PyTorch 2.9.0 are
+the CPU test versions. The target GPU setup still needs validation. PyTorch is
+pinned because the low-precision matrix update uses its internal Muon function.
+
+```bash
+uv venv --python 3.11 .venv
+source .venv/bin/activate
+uv pip install --python .venv/bin/python -r requirements.txt
+OMP_NUM_THREADS=1 python -m unittest -v
+```
+
+## Prepare data
+
+```bash
+python prepare.py
+```
+
+The first pass reads every raw JSON shard over the network. Budget for the full
+raw download even though it streams. Independently retain 1/8 of conversations
+on disk, then shuffle the retained rows and stop at exactly 1B target tokens.
+The compressed pool resumes by shard. If the pool is too small, increase
+`--fraction` and choose a fresh `--out`. The output is about 5 GB.
+The sampler keeps both kinds of conversations without imposing a ratio.
+The manifest pins both upstream revisions. Inspect counts before uploading.
+The [dataset terms](DATASET.md) include a noncommercial restriction.
+
+```bash
+hf auth login
+hf upload RockTheBoat/po_ptokach data . --repo-type dataset
+```
+
+## Eight-GPU machine
+
+Use a CUDA-enabled torch wheel and matching CUDA toolkit. Install a matching
+FlashAttention 2 build on this machine. Compiling it requires nvcc.
+
+```bash
+uv pip install packaging ninja psutil setuptools wheel
+uv pip install --no-build-isolation 'flash-attn>=2.8,<3'
+hf download RockTheBoat/po_ptokach --repo-type dataset --local-dir data
+nvidia-smi topo -m
+torchrun --standalone --nproc-per-node=8 probe.py
+torchrun --standalone --nproc-per-node=8 train.py --benchmark 64
+```
+
+The probe times synthetic all-reduces. The benchmark runs the first real round,
+including the sharded outer update, without checkpoint writes. It discards the
+result. A 12-hour run needs 23,149 aggregate targets/s including I/O. Allow
+extra time for loading, checkpoints and export. The first round has more tokens
+than an average round. Use its tokens/s, not a fixed seconds-per-round cutoff.
+No measured GPU throughput or 24 GiB fit is claimed. Try a smaller logits
+`--chunk` if cross-entropy peaks too high.
+
+```bash
+torchrun --standalone --nproc-per-node=8 train.py --out runs/base
+# Resume after an interruption, using the last completed checkpoint
+torchrun --standalone --nproc-per-node=8 train.py --resume runs/base/step-768 --out runs/resumed
+```
+
+Each worker has a full BF16 model and its own Muon momentum, low bits of
+matrix weights and FP32 AdamW state for embeddings, head, norms, convolution
+filters and other non-matrix parameters. Every 64 optimizer updates the workers
+reduce-scatter FP32 weights, apply Nesterov to the difference between the
+previous shared snapshot and the worker mean, then all-gather new weights.
+Only the outer snapshot and velocity are sharded. Local optimizer states persist.
+Initial tuning assumptions are peak LR 2e-5 with RMS-matched Muon scaling,
+32-step warmup, cosine decay, outer LR 0.7 and momentum 0.6. Validate loss on
+the target machine. There is no automatic LR search or 12-hour cutoff.
+
+| Stage | Targets | Local steps | Sync rounds | Packs per step per GPU | Reasoning weight |
+|---|---:|---:|---:|---:|---:|
+| 1 | 700,000,000 | 768 | 12 | 6–7 | 1 |
+| 2 | 300,000,000 | 384 | 6 | 5–6 | 0.05 |
+
+Each pack has 16,384 targets except for one short tail per worker per stage.
+At seven packs the machine consumes 917,504 tokens per update. Each independent
+worker uses 114,688 of those. The scheduler varies accumulation to finish both
+stages on full sync boundaries. The loss divides by target count before weighting
+changes the gradient scale. All prompts, wrappers and final responses have weight 1.
+
+Conversation starts reset positions and insert an EOS input to predict the first
+token. Long conversations can span blocks, with one predecessor token carried
+over and no cached context. FlashAttention gets variable-length boundaries.
+Convolution branches insert zero gaps to clear their history. Startup checks
+that changing the first conversation leaves the next hidden states unchanged.
+Activation checkpointing and chunked output projection limit memory.
+
+Resume checkpoints contain all eight local states and the shared model. Expect
+roughly 90 GB per checkpoint, every six rounds by default, with no pruning.
+Reserve at least 320 GB on the training host. Only directories with a
+`complete` marker can be resumed. Use a fresh output directory for each resume.
+The final weights and tokenizer stay local under `final/`.

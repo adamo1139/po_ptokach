@@ -1,0 +1,193 @@
+"""Full LFM3 MuLoCo run. Launch with torchrun, without DDP."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import time
+
+import torch
+import torch.distributed as dist
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from muloco import Local, Outer
+from network import backward, forward, isolate_convolutions
+from packed import Packed, WORKERS, SYNC, STAGES, schedule
+from prepare import MODEL
+
+
+def save(folder, model, inner, outer, step, settings):
+    folder.mkdir(exist_ok=True, parents=True)
+    if outer.rank == 0:
+        model.save_pretrained(folder / "model")
+    tmp = folder / f"rank-{outer.rank}.tmp"
+    torch.save(
+        dict(
+            step=step,
+            settings=settings,
+            inner=inner.state_dict(),
+            snapshot=outer.snapshot,
+            velocity=outer.velocity,
+            rng=torch.cuda.get_rng_state() if model.device.type == "cuda" else None,
+        ),
+        tmp,
+    )
+    tmp.replace(tmp.with_suffix(".pt"))
+    if outer.world > 1:
+        dist.barrier()
+    if outer.rank == 0:
+        (folder / "complete").touch()
+    if outer.world > 1:
+        dist.barrier()
+
+
+def restore(folder, inner, outer, settings):
+    state = torch.load(
+        folder / f"rank-{outer.rank}.pt",
+        map_location="cpu",
+        weights_only=True,
+        mmap=True,
+    )
+    if state["settings"] != settings:
+        raise ValueError("Checkpoint settings mismatch")
+    inner.load_state_dict(state["inner"])
+    for key in ("snapshot", "velocity"):
+        for dst, src in zip(getattr(outer, key), state[key], strict=True):
+            dst.copy_(src)
+    if state["rng"] is not None:
+        torch.cuda.set_rng_state(state["rng"])
+    return state["step"]
+
+
+@torch.no_grad()
+def verify_packing(model):
+    # Exercise the actual attention backend and conv path before a long run.
+    sample = dict(
+        input_ids=torch.tensor([[2, 3, 4, 5, 6, 7, 8, 9]]),
+        position_ids=torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]]),
+        seq_idx=torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]]),
+    )
+    model.eval()
+    out = forward(model, sample)[4:]
+    sample["input_ids"][0, :4] = torch.tensor([17, 22, 10, 19])
+    torch.testing.assert_close(out, forward(model, sample)[4:], rtol=0.005, atol=0.005)
+    model.train()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", type=Path, default=Path("data"))
+    parser.add_argument("--out", type=Path, default=Path("runs/base"))
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument("--outer-lr", type=float, default=0.7)
+    parser.add_argument("--momentum", type=float, default=0.6)
+    parser.add_argument(
+        "--benchmark",
+        type=int,
+        default=0,
+        help="Local steps before one trial sync, no writes",
+    )
+    parser.add_argument("--chunk", type=int, default=512)
+    parser.add_argument("--save-rounds", type=int, default=6)
+    args = parser.parse_args()
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("nccl")
+    rank = dist.get_rank()
+    if dist.get_world_size() != WORKERS:
+        raise ValueError("Requires eight GPUs")
+    data = Packed(args.data)
+    meta = data.meta
+    if (
+        meta["model"] != MODEL
+        or meta["tokenizer"] != MODEL
+        or meta["model_revision"] != meta["tokenizer_revision"]
+        or meta["tokens"] != 10**9
+    ):
+        raise ValueError("Expected 1B targets with matching LFM3 base revision")
+    if args.resume and not (args.resume / "complete").exists():
+        raise ValueError("Incomplete checkpoint")
+    if not args.benchmark and not args.resume and args.out.exists():
+        raise FileExistsError(args.out)
+    settings = dict(
+        meta=meta, lr=args.lr, outer_lr=args.outer_lr, momentum=args.momentum
+    )
+    torch.manual_seed(42 + rank)
+    model = AutoModelForCausalLM.from_pretrained(
+        args.resume / "model" if args.resume else MODEL,
+        revision=None if args.resume else meta["model_revision"],
+        dtype=torch.bfloat16,
+        attn_implementation="flash_attention_2",
+    ).cuda()
+    model.config.use_cache = False
+    isolate_convolutions(model)
+    verify_packing(model)
+    model.activation_checkpointing_enable()
+    inner = Local(model)
+    outer = Outer(inner, rank, WORKERS)
+    start = restore(args.resume, inner, outer, settings) if args.resume else 0
+    steps = sum(r for _, r, _ in STAGES) * SYNC
+    if outer.world > 1:
+        dist.barrier()
+    torch.cuda.synchronize()
+    begin = time.monotonic()
+    consumed = 0
+    trial = args.benchmark
+    for step, weight, blocks in schedule(rank):
+        if step <= start:
+            continue
+        count = sum(n for _, n in blocks)
+        consumed += count * WORKERS
+        total = torch.zeros((), device="cuda")
+        for offset, n in blocks:
+            total += backward(model, data.block(offset, n, weight), count, args.chunk)
+        norm = torch.nn.utils.clip_grad_norm_(
+            model.parameters(), 1.0, error_if_nonfinite=True
+        )
+        scale = min(step / 32, 1.0) * (
+            0.55 + 0.45 * math.cos(math.pi * max(0, step - 32) / (steps - 32))
+        )
+        inner.step(args.lr * scale)
+        if rank == 0:
+            print(
+                f"{step}/{steps} local_loss={total.item():.5f} grad_norm={norm.item():.4f}",
+                flush=True,
+            )
+        if step % SYNC == 0 or step - start == trial:
+            dist.barrier()
+            torch.cuda.synchronize()
+            local = time.monotonic() - begin
+            outer.sync(args.outer_lr, args.momentum)
+            torch.cuda.synchronize()
+            elapsed = time.monotonic() - begin
+            if rank == 0:
+                print(
+                    json.dumps(
+                        dict(
+                            step=step,
+                            local_seconds=local,
+                            sync_seconds=elapsed - local,
+                            tokens=consumed,
+                            tokens_s=consumed / elapsed,
+                            peak_GiB=torch.cuda.max_memory_allocated() / 2**30,
+                        )
+                    ),
+                    flush=True,
+                )
+            if trial and step - start >= trial:
+                break
+            if not trial and step // SYNC % args.save_rounds == 0:
+                save(args.out / f"step-{step}", model, inner, outer, step, settings)
+            begin = time.monotonic()
+            consumed = 0
+    if not trial and rank == 0:
+        model.config.use_cache = True
+        model.save_pretrained(args.out / "final")
+        AutoTokenizer.from_pretrained(
+            MODEL, revision=meta["model_revision"]
+        ).save_pretrained(args.out / "final")
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

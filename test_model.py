@@ -1,0 +1,169 @@
+import unittest
+import torch
+from transformers import Lfm3Config, Lfm3ForCausalLM
+from network import forward, backward, isolate_convolutions
+
+
+def tiny():
+    torch.manual_seed(1)
+    cfg = Lfm3Config(
+        hidden_size=32,
+        vocab_size=128,
+        num_hidden_layers=5,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        intermediate_size=64,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+        sliding_window=4,
+    )
+    cfg._attn_implementation = "eager"
+    model = Lfm3ForCausalLM(cfg)
+    isolate_convolutions(model)
+    return model
+
+
+def sample():
+    return dict(
+        input_ids=torch.tensor([[2, 3, 4, 5, 2, 7, 8]]),
+        position_ids=torch.tensor([[0, 1, 2, 3, 0, 1, 2]]),
+        seq_idx=torch.tensor([[0, 0, 0, 0, 1, 1, 1]]),
+        labels=torch.tensor([[3, 4, 5, 6, 7, 8, 9]]),
+        weights=torch.tensor([[1.0, 1.0, 0.05, 1.0, 1.0, 1.0, 1.0]]),
+    )
+
+
+class PackedTest(unittest.TestCase):
+    def test_isolation(self):
+        model = tiny()
+        batch = sample()
+        packed = forward(model, batch)
+        second = {k: v[:, 4:] for k, v in batch.items()}
+        second["seq_idx"] = torch.zeros_like(second["seq_idx"])
+        torch.testing.assert_close(packed[4:], forward(model, second))
+
+    def test_loss(self):
+        model = tiny()
+        batch = sample()
+        logits = model.lm_head(forward(model, batch))
+        loss = (
+            torch.nn.functional.cross_entropy(
+                logits, batch["labels"][0], reduction="none"
+            )
+            * batch["weights"][0]
+        ).mean()
+        loss.backward()
+        reference = [p.grad.clone() for p in model.parameters()]
+        model.zero_grad()
+        model.activation_checkpointing_enable()
+        actual = backward(model, batch, 7, 3)
+        torch.testing.assert_close(actual, loss)
+        for p, expected in zip(model.parameters(), reference):
+            torch.testing.assert_close(p.grad, expected)
+
+    def test_muon(self):
+        from muloco import Local, Outer, nesterov
+
+        model = tiny().bfloat16()
+        inner = Local(model)
+        outer = Outer(inner, 0, 1)
+        initial = outer.snapshot[0].clone()
+        backward(model, sample(), 7)
+        inner.step(1e-4)
+        after = next(outer.chunks()).clone()
+        outer.sync()
+        self.assertFalse(torch.equal(initial, after))
+        torch.testing.assert_close(
+            outer.snapshot[0], initial + (after - initial) * 1.12
+        )
+        restored = Local(model)
+        restored.load_state_dict(inner.state_dict())
+        for a, b in zip(outer.chunks(), Outer(restored, 0, 1).chunks()):
+            torch.testing.assert_close(a, b)
+        ref = torch.tensor([1.0])
+        v = torch.tensor([0.0])
+        nesterov(ref, v, torch.tensor([0.5]), 0.7, 0.6)
+        torch.testing.assert_close(ref, torch.tensor([0.44]))
+
+
+def worker(rank, store, model):
+    import torch.distributed as dist
+    from muloco import Local, Outer
+
+    dist.init_process_group("threaded", store=store, rank=rank, world_size=2)
+    inner = Local(model)
+    outer = Outer(inner, rank, 2)
+    original = next(outer.chunks()).clone()
+    inner.low[0].fill_(rank + 1)
+    outer.sync()
+    torch.testing.assert_close(
+        next(outer.chunks()), original + 1.5 * 1.12, atol=0.0001, rtol=0.0001
+    )
+    dist.destroy_process_group()
+
+
+class SyncTest(unittest.TestCase):
+    def test_two_workers(self):
+        import concurrent.futures
+        from torch.testing._internal.distributed import multi_threaded_pg as pg
+
+        store = torch.distributed.HashStore()
+        models = [tiny().bfloat16(), tiny().bfloat16()]
+        torch._C._distributed_c10d._set_thread_isolation_mode(True)
+        pg._install_threaded_pg()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                tasks = [pool.submit(worker, i, store, m) for i, m in enumerate(models)]
+                for task in tasks:
+                    task.result()
+        finally:
+            pg._uninstall_threaded_pg()
+            torch._C._distributed_c10d._set_thread_isolation_mode(False)
+
+
+class ResumeTest(unittest.TestCase):
+    def test_resume(self):
+        import tempfile
+        from pathlib import Path
+        from train import save, restore, verify_packing
+        from muloco import Local, Outer
+
+        with tempfile.TemporaryDirectory() as init:
+            tiny().save_pretrained(init)
+            model = Lfm3ForCausalLM.from_pretrained(
+                init, dtype=torch.bfloat16, attn_implementation="eager"
+            )
+        isolate_convolutions(model)
+        verify_packing(model)
+        local = Local(model)
+        outer = Outer(local, 0, 1)
+        backward(model, sample(), 7)
+        local.step(1e-4)
+        outer.sync()
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            save(folder, model, local, outer, 64, {})
+            loaded = Lfm3ForCausalLM.from_pretrained(
+                folder / "model", dtype=torch.bfloat16, attn_implementation="eager"
+            )
+            isolate_convolutions(loaded)
+            inner = Local(loaded)
+            resumed = Outer(inner, 0, 1)
+            self.assertEqual(restore(folder, inner, resumed, {}), 64)
+            for (name, p), (name2, q) in zip(
+                model.named_parameters(), loaded.named_parameters(), strict=True
+            ):
+                self.assertEqual(name, name2)
+                torch.testing.assert_close(p, q, msg=name)
+            torch.testing.assert_close(
+                forward(model, sample()), forward(loaded, sample()), rtol=0, atol=0
+            )
+            for m, opt, sync in [(model, local, outer), (loaded, inner, resumed)]:
+                m.train()
+                backward(m, sample(), 7)
+                opt.step(1e-4)
+                sync.sync()
+            for a, b in zip(outer.chunks(), resumed.chunks(), strict=True):
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
