@@ -11,6 +11,7 @@ from pathlib import Path
 
 import ijson
 import numpy as np
+from tqdm import tqdm
 
 SOURCE = "stepfun-ai/Step-3.5-Flash-SFT"
 MODEL = "LiquidAI/LFM3-1.7B-Base"
@@ -78,15 +79,22 @@ def encode(tokenizer, row):
     return ids, mask
 
 
-def sample_shard(stream, dest, seed, fraction):
+def sample_shard(stream, dest, seed, fraction, progress=None):
+    position = 0
     rng = random.Random(seed)
     tmp = dest.with_suffix(".partial")
     with tmp.open("wb") as out:
         for row in ijson.items(stream, "item", use_float=True):
+            if progress is not None:
+                current = stream.tell()
+                progress.update(current - position)
+                position = current
             if rng.random() < fraction and marked_messages(row) is not None:
                 raw = zlib.compress(json.dumps(row, ensure_ascii=False).encode(), 1)
                 out.write(struct.pack("<I", len(raw)))
                 out.write(raw)
+    if progress is not None:
+        progress.update(stream.tell() - position)
     tmp.replace(dest)
 
 
@@ -109,6 +117,14 @@ def pack(rows, tokenizer, dest, budget):
     count = dialogs = reasoning = 0
     offsets = []
     with (
+        tqdm(
+            total=budget,
+            desc="Tokenizacja",
+            unit="tok",
+            unit_scale=True,
+            dynamic_ncols=True,
+            disable=None,
+        ) as progress,
         (dest / "tokens.bin").open("wb") as ids,
         (dest / "reasoning.bin").open("wb") as mask,
     ):
@@ -126,8 +142,8 @@ def pack(rows, tokenizer, dest, budget):
             count += n
             dialogs += 1
             reasoning += int(m[:n].sum())
-            if dialogs % 1000 == 0:
-                print(dialogs, count, flush=True)
+            progress.set_postfix(rozmowy=dialogs, refresh=False)
+            progress.update(n)
             if count == budget:
                 np.asarray(offsets, dtype="<u8").tofile(dest / "starts.bin")
                 return dict(
@@ -154,6 +170,7 @@ def main():
     a = p.parse_args()
     if not 0 < a.fraction <= 1 or a.tokens <= 0:
         p.error("Invalid fraction or token budget")
+    print("Ładuję tokenizer i listę plików z Hugging Face…", flush=True)
     api = HfApi()
     model_sha = api.model_info(MODEL, revision=a.revision).sha
     tok = AutoTokenizer.from_pretrained(MODEL, revision=model_sha)
@@ -168,7 +185,7 @@ def main():
             ]
         },
     )
-    info = api.dataset_info(SOURCE, revision=a.source_revision)
+    info = api.dataset_info(SOURCE, revision=a.source_revision, files_metadata=True)
     shards = sorted(
         s.rfilename
         for s in info.siblings
@@ -179,16 +196,32 @@ def main():
     pool = Path("pool") / FILTER / f"{info.sha}-{a.seed}-{a.fraction}"
     pool.mkdir(parents=True, exist_ok=True)
     fs = HfFileSystem()
-    paths = []
-    for i, name in enumerate(shards):
-        path = pool / f"{i}.dat"
-        paths.append(path)
-        if not path.exists():
-            print(i + 1, len(shards), name, flush=True)
+    paths = [pool / f"{i}.dat" for i in range(len(shards))]
+    sizes = {s.rfilename: s.size for s in info.siblings}
+    total = (
+        sum(sizes[name] or 0 for name in shards)
+        if all(sizes[name] for name in shards)
+        else None
+    )
+    initial = sum(
+        sizes[name] or 0 for name, path in zip(shards, paths) if path.exists()
+    )
+    with tqdm(
+        total=total,
+        initial=initial,
+        desc="Pobieranie i filtracja",
+        unit="B",
+        unit_scale=True,
+        dynamic_ncols=True,
+    ) as progress:
+        for i, (name, path) in enumerate(zip(shards, paths), 1):
+            if path.exists():
+                continue
+            progress.set_postfix_str(f"plik {i}/{len(shards)}")
             with fs.open(
                 f"datasets/{SOURCE}@{info.sha}/{name}", "rb", block_size=16 << 20
             ) as stream:
-                sample_shard(stream, path, f"{a.seed}/{name}", a.fraction)
+                sample_shard(stream, path, f"{a.seed}/{name}", a.fraction, progress)
     a.out.mkdir(parents=True, exist_ok=False)
     stats = pack(shuffled(paths, a.seed), tok, a.out, a.tokens)
     stats.update(
@@ -202,6 +235,7 @@ def main():
         tokenizer_revision=model_sha,
         eos=tok.eos_token_id,
     )
+    print("Obliczam sumy kontrolne…", flush=True)
     stats["sha256"] = {}
     for path in a.out.glob("*.bin"):
         with path.open("rb") as f:
