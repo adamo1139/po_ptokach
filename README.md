@@ -208,16 +208,16 @@ Rank zero logs one run to `loopy pica` under the default account or
 zero loss and pre-clip gradient norm, LR, user and reasoning weights and aggregate token counts.
 Each worker clips the accumulated gradient L2 norm to 3.0 before the optimizer step.
 Live throughput (`train/estimated_tokens_s`) divides global batch tokens by rank
-zero's step time. Live MFU (`train/estimated_mfu_pct`) uses that worker's
+zero's step time. Live aggregate TFLOP/s (`train/estimated_tflops`) extrapolates that worker's
 packed attention and dense FLOPs for the current step. Both exclude outer sync.
 Use `round/tokens_s` for measured throughput across workers.
 At each outer update, `round/loss` is the weighted loss summed across all
 workers divided by the round's total target count. Throughput includes outer
-synchronization and excludes checkpoint writes. The estimated `round/mfu_pct` uses
+synchronization and excludes checkpoint writes. The estimated `round/tflops` uses
 six FLOPs per unique parameter per target plus forward and backward attention
 matrix products counted from packed causal positions and sliding windows.
-The denominator uses elapsed round time and eight GPUs at 80 dense BF16
-TFLOP/s each (RTX 3090 Ti). Override the per-card peak with `--peak-tflops`.
+Divide the total across all workers by elapsed round seconds and 1e12.
+This estimates useful model throughput without assuming any GPU peak.
 Compilation, recomputation and optimizer time count toward elapsed time.
 Use `WANDB_MODE=offline` to queue
 logs on disk when the training host lacks network access.

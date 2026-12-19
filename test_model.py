@@ -254,9 +254,9 @@ class ExportTest(unittest.TestCase):
             self.assertTrue(loaded.config.use_cache)
             torch.testing.assert_close(model.state_dict(), loaded.state_dict())
 
-    def test_mfu(self):
+    def test_tflops(self):
         from types import SimpleNamespace
-        from train import attention_flops, mfu_percent, step_estimates
+        from train import attention_flops, model_tflops, step_estimates
 
         cfg = SimpleNamespace(
             layer_types=["conv", "full_attention", "sliding_attention"],
@@ -266,10 +266,10 @@ class ExportTest(unittest.TestCase):
         )
         pos = torch.tensor([[0, 1, 2, 0, 1]])
         self.assertEqual(attention_flops(cfg, pos), 12 * 4 * 8 * (9 + 8))
-        self.assertAlmostEqual(mfu_percent(320e12, 2, 80), 25.0)
-        throughput, pct = step_estimates(10_000, 1_000_000_000, 20e12, 2, 80)
+        self.assertAlmostEqual(model_tflops(320e12, 2), 160.0)
+        throughput, tflops = step_estimates(10_000, 1_000_000_000, 20e12, 2)
         self.assertEqual(throughput, 40_000)
-        self.assertAlmostEqual(pct, 50.0)
+        self.assertAlmostEqual(tflops, 320.0)
 
 
 class TrackingTest(unittest.TestCase):

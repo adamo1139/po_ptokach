@@ -96,15 +96,15 @@ def attention_flops(config, positions):
     return 12 * config.num_attention_heads * config.head_dim * pairs
 
 
-def mfu_percent(flops, seconds, peak_tflops):
-    return 100 * flops / (seconds * WORKERS * peak_tflops * 1e12)
+def model_tflops(flops, seconds):
+    return flops / seconds / 1e12
 
 
-def step_estimates(count, params, attention, seconds, peak_tflops):
+def step_estimates(count, params, attention, seconds):
     """Extrapolate rank zero's work without synchronizing independent workers."""
     throughput = count * WORKERS / seconds
     flops = (6 * params * count + attention) * WORKERS
-    return throughput, mfu_percent(flops, seconds, peak_tflops)
+    return throughput, model_tflops(flops, seconds)
 
 
 def restore(folder, inner, outer, settings):
@@ -185,12 +185,6 @@ def main():
         help="Last N layers to retain without activation checkpointing",
     )
     parser.add_argument("--chunk", type=int, default=512)
-    parser.add_argument(
-        "--peak-tflops",
-        type=float,
-        default=80.0,
-        help="Dense BF16 peak per GPU (default RTX 3090 Ti)",
-    )
     args = parser.parse_args()
     if args.muon_lr is None:
         args.muon_lr = args.lr
@@ -198,8 +192,6 @@ def main():
         parser.error("Learning rates must be finite and positive")
     if min(args.chunk, args.muon_batch) < 1 or args.keep_layers < 0:
         parser.error("Invalid chunk, Muon batch or retained layer count")
-    if not math.isfinite(args.peak_tflops) or args.peak_tflops <= 0:
-        parser.error("--peak-tflops must be finite and positive")
     if args.cuda_graphs and not args.compile:
         parser.error("--cuda-graphs requires --compile")
     if args.cudnn_benchmark and args.triton_conv:
@@ -282,7 +274,6 @@ def main():
             settings,
             mean_global_batch_tokens=MEAN_BATCH_TOKENS,
             max_grad_norm=MAX_GRAD_NORM,
-            peak_tflops=args.peak_tflops,
             parameters=params,
         ),
         args.resume,
@@ -326,18 +317,17 @@ def main():
         metrics = {}
         if rank == 0:
             loss_value, pre_clip = total.item(), norm.item()
-            throughput, step_mfu = step_estimates(
+            throughput, step_tflops = step_estimates(
                 count,
                 params,
                 step_attention,
                 time.monotonic() - step_begin,
-                args.peak_tflops,
             )
             metrics = {
                 "train/rank0_loss": loss_value,
                 "train/rank0_grad_norm": pre_clip,
                 "train/estimated_tokens_s": throughput,
-                "train/estimated_mfu_pct": step_mfu,
+                "train/estimated_tflops": step_tflops,
                 "train/lr": lr,
                 "train/muon_base_lr": muon_lr,
                 "train/tokens": tokens_seen,
@@ -347,7 +337,7 @@ def main():
             }
             print(
                 f"{step}/{steps} lr={lr:.6g} local_loss={loss_value:.5f} "
-                f"grad_norm_pre_clip={pre_clip:.4f} throughput {throughput:,.0f} tok/s MFU {step_mfu:.2f}% (est.)",
+                f"grad_norm_pre_clip={pre_clip:.4f} throughput {throughput:,.0f} tok/s {step_tflops:,.1f} TFLOP/s (est.)",
                 flush=True,
             )
         if step % SYNC == 0 or step - start == trial:
@@ -365,7 +355,7 @@ def main():
                 loss_sum, attention = stats.tolist()
                 flops = 6 * params * consumed + attention
                 summary = dict(
-                    mfu_pct=mfu_percent(flops, elapsed, args.peak_tflops),
+                    tflops=model_tflops(flops, elapsed),
                     local_seconds=local,
                     sync_seconds=elapsed - local,
                     tokens=consumed,
