@@ -12,6 +12,8 @@ from urllib.request import Request, urlopen
 from tqdm import tqdm
 
 PROBE_SIZE = 512
+PROBE_TOKENS = 20_000
+FIT_TOKENS = 4_000
 DATA = "LiquidAI/antidoom-mix-v1.0"
 
 
@@ -79,7 +81,7 @@ def sample(url, model, prompt, fit, seed):
         min_p=0.01 if fit else 0.0,
         repetition_penalty=1.0 if fit else 1.05,
         seed=seed,
-        max_tokens=4000,
+        max_tokens=FIT_TOKENS if fit else PROBE_TOKENS,
         return_token_ids=True,
         add_special_tokens=False,
     )
@@ -133,7 +135,10 @@ def main():
     fit = a.mode == "fit"
     stream = prompts(ds, tok, PROBE_SIZE if fit else 0)
     pairs = []
-    counts = Counter()
+    counts = Counter(loops=0)
+    if not fit:
+        end_id = tok.convert_tokens_to_ids("</think>")
+        counts.update(unclosed=0, loops_after_4000=0)
     target = a.target if fit else PROBE_SIZE
     with (
         ThreadPoolExecutor(a.workers) as pool,
@@ -167,6 +172,12 @@ def main():
                 counts["prompts"] += 1
                 counts["length"] += int(finish == "length")
                 pair = boundary(ids, tok)
+                if not fit:
+                    counts["unclosed"] += int(end_id not in ids)
+                    # The last token of the returned prefix starts the loop.
+                    counts["loops_after_4000"] += int(
+                        pair is not None and len(pair) > 4000
+                    )
                 if pair:
                     counts["loops"] += 1
                     if fit:
@@ -179,6 +190,7 @@ def main():
     report = dict(
         counts,
         workers=a.workers,
+        max_tokens=FIT_TOKENS if fit else PROBE_TOKENS,
         model=a.model,
         revision=a.revision,
         dataset=pin.read_text().strip(),
@@ -187,9 +199,8 @@ def main():
     )
     print(json.dumps(report, indent=2))
     if not fit:
-        dest = Path("results") / (
-            "anti-after.json" if Path(a.model).is_dir() else "anti-before.json"
-        )
+        stage = "after" if Path(a.model).is_dir() else "before"
+        dest = Path("results") / f"anti-{stage}-{PROBE_TOKENS}.json"
         dest.write_text(json.dumps(report, indent=2))
         return
     input(

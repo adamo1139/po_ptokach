@@ -23,6 +23,7 @@ class AntiTest(unittest.TestCase):
                 )
                 body = json.loads(send.call_args.args[0].data)
                 self.assertEqual(body["temperature"], temp)
+                self.assertEqual(body["max_tokens"], 4000 if fit else 20000)
                 self.assertTrue(body["return_token_ids"])
                 self.assertNotIn("thinking_token_budget", body)
 

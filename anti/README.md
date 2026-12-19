@@ -26,7 +26,9 @@ The probe submits all 512 held-out prompts concurrently to check for repetition
 inside reasoning. Set `WORKERS` to cap in-flight requests.
 It reports the fraction with a detectable loop boundary and the number
 of length stops separately. It uses the benchmark sampler (0.7, top-p
-0.95, top-k 40, repetition penalty 1.05) and a 4,000-token cap.
+0.95, top-k 40, repetition penalty 1.05) and a 20,000-token generation cap.
+`unclosed` counts outputs that omit `</think>`. `loops_after_4000` counts
+detected loop boundaries beyond the original 4,000-token cutoff.
 This is a short diagnostic. A low rate may miss loops that start later.
 Compare the same prompts before and after training. The diagnostic
 cannot identify the cause of previous GPQA timeouts.
@@ -99,6 +101,6 @@ ANTIDOOM=1 bash evaluation/rigga.sh ifeval
 ANTIDOOM=1 bash evaluation/rigga.sh gpqa
 ```
 
-Inspect `eval/results/anti-before.json` and `eval/results/anti-after.json`
+Inspect `eval/results/anti-before-20000.json` and `eval/results/anti-after-20000.json`
 alongside accuracy, invalid answers and truncations. Compare GPQA using
 the same forced closure policy and token budget on both checkpoints.
