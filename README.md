@@ -18,6 +18,49 @@ uv pip install --python .venv/bin/python -r requirements.txt
 OMP_NUM_THREADS=1 python -m unittest -v
 ```
 
+## Continue Loopy Pica SFT on fresh 32K packs
+
+On machina, use the existing preparation environment and tokenizers 1.0.0 install.
+Keep the original `data/2b-tools` directory available for exclusion checks.
+
+```bash
+source ../.venv/bin/activate
+python -u prepare_continue.py
+```
+
+The script streams fresh Step shards from the original source revision.
+It excludes every previously sampled shard, including the partially consumed
+last one. SHA-256 fingerprints of complete token ID sequences exclude exact
+duplicates against the previous dataset and within the candidate pool.
+Related prompts with different answers can still occur.
+
+The picker requires nonempty reasoning on every assistant turn, matched
+reasoning markers and a final nonempty assistant answer. It counts the
+entire formatted conversation including tools, delimiters and trailing newline.
+It rejects anything over 32,768 tokens. The first progress target is 625M
+eligible tokens, providing spare lengths for exact fits. If necessary it
+streams more. Selection is length-dependent. No source conversation is
+sliced or repeated. Temporary candidates are removed on exit. Allow about
+6 GB of disk space for the initial pool and output, plus headroom. There
+is no partial download resume for this script.
+
+The final `data/500m-fresh-32k` directory contains exactly 500M targets.
+Transfer it to the same relative path on rigga before benchmarking.
+
+```bash
+source .venv-train/bin/activate
+export NCCL_P2P_LEVEL=SYS OMP_NUM_THREADS=1 TORCHINDUCTOR_COMPILE_THREADS=2
+torchrun --standalone --nproc-per-node=8 train.py --data data/500m-fresh-32k --benchmark 16
+```
+
+For the full run omit `--benchmark 16`. The manifest selects the merged
+RockTheBoat/loopy-pica-1.7B-SFT checkpoint at revision
+`f9fc1bb7dddc84a2b929465311a4f86a64b5b002`. Start with fresh optimizers.
+The original schedule is scaled to 576 steps with a 64-step warmup and the
+same average batch. Reasoning weight is 1 through 350M targets then 0.05.
+User weight is 0.2. Exports go to `runs/continue-500m` at 400M, 450M and 500M.
+The reader rejects a pack that would split a conversation.
+
 ## Prepare data
 
 ```bash

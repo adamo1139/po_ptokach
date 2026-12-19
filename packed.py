@@ -20,19 +20,27 @@ TOTAL_TOKENS = sum(tokens for tokens, _, _ in SEGMENTS)
 EXPORTS = {1_600_000_000: "1600m", 1_800_000_000: "1800m", TOTAL_TOKENS: "final"}
 
 
-def schedule(rank):
+CONTINUE_MODEL = "RockTheBoat/loopy-pica-1.7B-SFT"
+CONTINUE_REVISION = "f9fc1bb7dddc84a2b929465311a4f86a64b5b002"
+CONTINUE_CONTEXT = 32768
+CONTINUE_SEGMENTS = tuple((n // 4, steps // 4, w) for n, steps, w in SEGMENTS)
+CONTINUE_EXPORTS = {400_000_000: "400m", 450_000_000: "450m", 500_000_000: "final"}
+WHOLE = "whole_dialogs_32k_v1"
+
+
+def schedule(rank, segments=SEGMENTS, context=CONTEXT):
     """Yield (step, reasoning weight, [(target start, length), ...])."""
     if not 0 <= rank < WORKERS:
         raise ValueError(rank)
     base = step = 0
-    for tokens, steps, weight in SEGMENTS:
+    for tokens, steps, weight in segments:
         per_worker = tokens // WORKERS
-        packs = (per_worker + CONTEXT - 1) // CONTEXT
+        packs = (per_worker + context - 1) // context
         for i in range(steps):
             batch = []
             for j in range(i * packs // steps, (i + 1) * packs // steps):
-                length = min(CONTEXT, per_worker - j * CONTEXT)
-                start = base + j * CONTEXT * WORKERS + rank * length
+                length = min(context, per_worker - j * context)
+                start = base + j * context * WORKERS + rank * length
                 batch.append((start, length))
             step += 1
             yield step, weight, batch
@@ -55,11 +63,34 @@ class Packed:
         ):
             raise ValueError("Mismatched dataset files")
 
+        self.whole = self.meta.get("packing") == WHOLE
+        self.context = CONTINUE_CONTEXT if self.whole else CONTEXT
+        if self.whole:
+            if (
+                self.meta["context"] != self.context
+                or self.meta["tokens"] != TOTAL_TOKENS // 4
+            ):
+                raise ValueError("Unexpected continuation dataset size or context")
+            offsets = set(map(int, self.starts))
+            for rank in range(WORKERS):
+                for _, _, batch in schedule(rank, CONTINUE_SEGMENTS, self.context):
+                    if any(start not in offsets for start, _ in batch):
+                        raise ValueError("Scheduled window would split a conversation")
+
     def block(self, start, n, weight):
-        if not (0 < n <= CONTEXT and 0 <= start <= len(self.tokens) - n):
+        if not (0 < n <= self.context and 0 <= start <= len(self.tokens) - n):
             raise ValueError((start, n))
         stop = start + n
         lo, hi = self.starts.searchsorted([start, stop])
+        if self.whole and (
+            lo == len(self.starts)
+            or self.starts[lo] != start
+            or (
+                stop != len(self.tokens)
+                and (hi == len(self.starts) or self.starts[hi] != stop)
+            )
+        ):
+            raise ValueError("Block would truncate a conversation")
         boundaries = (self.starts[lo:hi] - start).astype(np.int32)
         new = np.zeros(n, dtype=bool)
         new[boundaries] = True

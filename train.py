@@ -17,6 +17,10 @@ from network import backward, forward, configure_model, fused_loss
 from packed import (
     USER_WEIGHT,
     CONTEXT,
+    CONTINUE_MODEL,
+    CONTINUE_REVISION,
+    CONTINUE_SEGMENTS,
+    CONTINUE_EXPORTS,
     Packed,
     WORKERS,
     SYNC,
@@ -48,7 +52,9 @@ def learning_rate(step, target=DEFAULT_LR):
     return target * min(step / WARMUP_STEPS, 1.0)
 
 
-def start_tracking(rank, settings, resume=None, benchmark=0):
+def start_tracking(
+    rank, settings, resume=None, benchmark=0, context=CONTEXT, stages=STAGES
+):
     if rank != 0:
         return None
     import wandb
@@ -63,9 +69,9 @@ def start_tracking(rank, settings, resume=None, benchmark=0):
         config=dict(
             **settings,
             workers=WORKERS,
-            context=CONTEXT,
+            context=context,
             sync_interval=SYNC,
-            stages=STAGES,
+            stages=stages,
             optimizer="MuLoCo",
             benchmark_steps=benchmark,
         ),
@@ -146,7 +152,7 @@ def verify_packing(model):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("data/2b-tools"))
-    parser.add_argument("--out", type=Path, default=Path("runs/base-2b"))
+    parser.add_argument("--out", type=Path)
     parser.add_argument(
         "--resume",
         type=Path,
@@ -208,19 +214,26 @@ def main():
         raise ValueError("Requires eight GPUs")
     data = Packed(args.data)
     meta = data.meta
+    model_id = CONTINUE_MODEL if data.whole else MODEL
+    segments = CONTINUE_SEGMENTS if data.whole else SEGMENTS
+    exports = CONTINUE_EXPORTS if data.whole else EXPORTS
+    if args.out is None:
+        args.out = Path("runs/continue-500m" if data.whole else "runs/base-2b")
+    if data.whole and meta["model_revision"] != CONTINUE_REVISION:
+        raise ValueError("Unexpected Loopy Pica SFT revision")
     if meta.get("tool_format") != TOOL_FORMAT:
         raise ValueError(
             "Missing LFM3 tool schemas. Rebuild with the current prepare.py."
         )
     if (
         meta.get("conversation_filter") != FILTER
-        or meta["model"] != MODEL
-        or meta["tokenizer"] != MODEL
+        or meta["model"] != model_id
+        or meta["tokenizer"] != model_id
         or meta["model_revision"] != meta["tokenizer_revision"]
-        or meta["tokens"] != TOTAL_TOKENS
+        or meta["tokens"] != sum(n for n, _, _ in segments)
     ):
         raise ValueError(
-            "Expected 2B LFM3 Base targets with reasoning on every assistant turn"
+            "Dataset size or tokenizer does not match the selected training schedule"
         )
     rolling = args.resume is not None and args.resume.is_file()
     legacy = args.resume is not None and not rolling
@@ -257,7 +270,7 @@ def main():
         settings["muon_base_lr"] = args.muon_lr
     torch.manual_seed(42 + rank)
     model = AutoModelForCausalLM.from_pretrained(
-        args.resume / "model" if legacy else MODEL,
+        args.resume / "model" if legacy else model_id,
         revision=None if legacy else meta["model_revision"],
         dtype=torch.bfloat16,
         attn_implementation="flash_attention_2",
@@ -276,8 +289,8 @@ def main():
     resume_settings = dict(
         settings,
         sync=SYNC,
-        segments=SEGMENTS,
-        context=CONTEXT,
+        segments=segments,
+        context=data.context,
         clip=MAX_GRAD_NORM,
         chunk=args.chunk,
     )
@@ -291,11 +304,11 @@ def main():
     outer = Outer(inner, rank, WORKERS)
     if legacy:
         start = restore(args.resume, inner, outer, settings)
-    if legacy and start > SEGMENTS[0][1]:
+    if legacy and start > segments[0][1]:
         raise ValueError(
             "Legacy checkpoints after the first stage use incompatible packing boundaries"
         )
-    steps = TOTAL_STEPS
+    steps = sum(n for _, n, _ in segments)
     params = sum(p.numel() for p in model.parameters())
     run = start_tracking(
         rank,
@@ -307,9 +320,11 @@ def main():
         ),
         args.resume,
         args.benchmark,
+        context=data.context,
+        stages=tuple((n, steps // SYNC, w) for n, steps, w in segments),
     )
     tokenizer = (
-        AutoTokenizer.from_pretrained(MODEL, revision=meta["model_revision"])
+        AutoTokenizer.from_pretrained(model_id, revision=meta["model_revision"])
         if rank == 0 and not args.benchmark
         else None
     )
@@ -322,7 +337,7 @@ def main():
     begin = time.monotonic()
     consumed = 0
     trial = args.benchmark
-    for step, weight, blocks in schedule(rank):
+    for step, weight, blocks in schedule(rank, segments, data.context):
         count = sum(n for _, n in blocks)
         tokens_seen += count * WORKERS
         if step <= start:
@@ -399,9 +414,9 @@ def main():
             round_loss.zero_()
             if trial and step - start >= trial:
                 break
-            if not trial and tokens_seen in EXPORTS:
+            if not trial and tokens_seen in exports:
                 if rank == 0:
-                    folder = args.out / EXPORTS[tokens_seen]
+                    folder = args.out / exports[tokens_seen]
                     if rolling and folder.exists():
                         print(f"Keeping published export {folder}", flush=True)
                     else:

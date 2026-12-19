@@ -1,0 +1,146 @@
+"""Synthetic-only tests for continuation sampling, packing and scheduling."""
+
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+import prepare_continue as fresh
+from packed import CONTINUE_SEGMENTS, CONTINUE_EXPORTS, WORKERS, SYNC, schedule
+
+
+class ContinuationTest(unittest.TestCase):
+    def test_schedule(self):
+        limits = fresh.windows()
+        self.assertEqual(len(limits), 15272)
+        self.assertEqual(sum(limits), 500_000_000)
+        self.assertEqual(max(limits), 32768)
+        total = 0
+        saves = []
+        for step, _, batch in schedule(0, CONTINUE_SEGMENTS, 32768):
+            total += sum(n for _, n in batch) * WORKERS
+            if total in CONTINUE_EXPORTS:
+                self.assertEqual(step % SYNC, 0)
+                saves.append(total)
+        self.assertEqual(saves, [400_000_000, 450_000_000, 500_000_000])
+
+    def test_exact_packing(self):
+        lengths = [4] * 40 + [6] * 40
+        limits = [10] * 20
+        plan = fresh.plan(lengths, limits)
+        self.assertEqual(plan, fresh.plan(lengths, limits))
+        flat = [i for pack in plan for i in pack]
+        self.assertEqual(len(flat), len(set(flat)))
+        self.assertEqual([sum(lengths[i] for i in pack) for pack in plan], limits)
+        self.assertIsNone(fresh.plan([9], [8]))
+        with self.assertRaises(ValueError):
+            fresh.plan([32769], [32768])
+
+    def test_complete(self):
+        tags = (1, 2, 3, 4, 5)
+        for n in (32768, 32769):
+            ids = np.array([1, 3] + [6] * (n - 6) + [4, 7, 2, 5])
+            mask = (ids == 6).astype("u1")
+            self.assertEqual(fresh.complete(ids, mask, tags), n == 32768)
+            ids[-4] = 6
+            self.assertFalse(fresh.complete(ids, mask, tags))
+            self.assertFalse(fresh.complete(ids[:-3], mask[:-3], tags))
+
+    def test_synthetic_build(self):
+        from transformers import AutoTokenizer
+        from prepare import marked_messages, MODEL
+        from huggingface_hub.constants import HF_HUB_CACHE
+
+        cache = (
+            Path(HF_HUB_CACHE) / ("models--" + MODEL.replace("/", "--")) / "snapshots"
+        )
+        path = next(
+            (
+                x
+                for x in cache.glob("*")
+                if (x / "chat_template.jinja").exists()
+                and (x / "tokenizer.json").exists()
+            ),
+            None,
+        )
+        if path is None or not Path(".tok-v1").is_dir():
+            self.skipTest("Requires local LFM3 tokenizer")
+        tok = AutoTokenizer.from_pretrained(path, local_files_only=True)
+        engine = fresh.load_engine(path / "tokenizer.json", 2)
+
+        def row(text):
+            return dict(
+                conversations=[
+                    dict(role="user", content=text),
+                    dict(
+                        role="assistant",
+                        content="done",
+                        reasoning_content="one plus one",
+                    ),
+                ]
+            )
+
+        old, new = row("old"), row("new")
+        a, b = fresh.encode_batch(
+            tok, engine, [marked_messages(old), marked_messages(new)]
+        )
+        n = len(b[0])
+        calls = []
+
+        def opener(name):
+            calls.append(name)
+            return io.BytesIO(
+                json.dumps([old, row(" Test" * 33000), new, new]).encode()
+            )
+
+        meta = dict(
+            sampled_shards=["used"],
+            eos=tok.eos_token_id,
+            sha256={"tokens.bin": "old"},
+            source_revision="test",
+        )
+        with (
+            TemporaryDirectory() as d,
+            patch.object(fresh, "BUDGET", n),
+            patch.object(fresh, "windows", return_value=[n]),
+            patch.object(fresh, "original_hashes", return_value={fresh.digest(a[0])}),
+            patch("builtins.print"),
+        ):
+            root = Path(d)
+            fresh.build(
+                SimpleNamespace(previous=root, batch_size=4),
+                root,
+                meta,
+                ["used", "fresh"],
+                opener,
+                tok,
+                engine,
+            )
+            self.assertEqual(calls, ["fresh"])
+            result = json.loads((root / "manifest.json").read_text())
+            self.assertEqual(result["rejected"], {"duplicate": 2, "oversize": 1})
+            self.assertEqual(result["dialogs"], 1)
+            np.testing.assert_array_equal(np.fromfile(root / "tokens.bin", "<u4"), b[0])
+            np.testing.assert_array_equal(
+                np.fromfile(root / "loss_types.bin", "u1"), b[1]
+            )
+
+    def test_reader_refuses_partial_dialog(self):
+        from packed import Packed
+
+        data = Packed.__new__(Packed)
+        data.whole = True
+        data.context = 32768
+        data.starts = np.array([0, 5, 9], dtype="<u8")
+        data.tokens = np.arange(13, dtype="<u4")
+        data.meta = {"eos": 99}
+        data.loss_types = np.zeros(13, dtype="u1")
+        for start, n in ((1, 4), (0, 6), (5, 7), (10, 3)):
+            with self.assertRaises(ValueError):
+                data.block(start, n, 1)
+        self.assertEqual(data.block(5, 8, 1)["input_ids"][0, [0, 4]].tolist(), [99, 99])
