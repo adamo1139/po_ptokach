@@ -64,7 +64,7 @@ PY
     ifeval|gpqa)
         [[ -x .judge/bin/python ]] || uv venv --python 3.12 .judge
         source .judge/bin/activate
-        uv pip install 'transformers==5.24.1' tqdm
+        uv pip install 'transformers==5.24.1' tqdm 'jinja2>=3.1.6'
         if [[ $1 == ifeval ]]; then
             if [[ ! -d google-research/.git ]]; then
                 git clone --depth 1 --filter=blob:none --sparse https://github.com/google-research/google-research.git
