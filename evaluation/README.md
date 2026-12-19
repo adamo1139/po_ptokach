@@ -109,3 +109,22 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"RockTheBoat/loopy-pica-1.7B-SFT","messages":[{"role":"user","content":"Jak nazywa się stolica Polski?"}],"chat_template_kwargs":{"enable_thinking":true},"max_tokens":24000,"temperature":0.7,"top_k":40,"top_p":0.95,"repetition_penalty":1.05}'
 ```
+
+## GPQA repetition diagnostic
+
+With the original eight-replica server running, use
+`bash evaluation/rigga.sh gpqa-probe` for fresh GPQA Diamond inference.
+The command uses GPQA's sampler, 198 workers, 65,536 generated tokens and
+64,511 thinking tokens by default. It runs the same detector as `anti-probe`
+only on generated IDs before the first closing tag. It never trains.
+The directory `results/gpqa-probe-thinking-*/` contains standard GPQA
+outputs and numeric diagnostics. Reasoning text and token IDs are discarded.
+
+`loop_start_token` is the one-based position of the first trainable loop
+boundary reported for a response, or null. `loops_at_budget` counts responses
+with both a loop and at least the configured number of reasoning tokens.
+`reached_budget` measures length and cannot establish how the tag was emitted.
+The late-loop counts refer to the detected boundary, not the earliest token
+where a shorter run would have detected it. The detector can miss repetition
+expressed in different words. These are fresh samples, so use the new
+accuracy and loop counts together.

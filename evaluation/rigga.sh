@@ -54,13 +54,17 @@ case "${1:-}" in
     anti-smoke)
         exec "$train_python" -u "$here/../anti/fit.py" "$model" "$revision" "$anti_out" --smoke
         ;;
-    anti-probe|anti-fit)
+    anti-probe|anti-fit|gpqa-probe)
         [[ -d antidoom/.git ]] || git clone --depth 1 https://github.com/Liquid4All/antidoom.git
         git -C antidoom rev-parse HEAD | tee anti-revision
         [[ -x .judge/bin/python ]] || uv venv --python 3.12 .judge
         source .judge/bin/activate
         uv pip install 'transformers==5.24.1' tqdm 'jinja2>=3.1.6' datasets requests pyyaml
-        export PYTHONPATH=$work/antidoom/src
+        export PYTHONPATH="$work/antidoom/src:$here/.."
+        if [[ $1 == gpqa-probe ]]; then
+            exec python -u "$here/thinking.py" gpqa "$model" "$revision" --anti-probe \
+                --port "${PORT:-8000}" ${WORKERS:+--workers "$WORKERS"} ${MAX_TOKENS:+--limit "$MAX_TOKENS"}
+        fi
         exec python -u "$here/../anti/collect.py" "${1#anti-}" "$model" "$revision" "$train_python" \
             --out "$anti_out" --port "${PORT:-8000}" ${WORKERS:+--workers "$WORKERS"} --target "${PAIRS:-20000}"
         ;;
@@ -159,5 +163,5 @@ PY
         printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$work/results/command.txt"
         python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$work/results/runner.log"
         ;;
-    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve8|serve|anti-smoke|anti-probe|anti-fit|ifeval|gpqa|codesota|pl|en}" >&2; exit 2 ;;
+    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve8|serve|gpqa-probe|anti-smoke|anti-probe|anti-fit|ifeval|gpqa|codesota|pl|en}" >&2; exit 2 ;;
 esac

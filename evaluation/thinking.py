@@ -111,7 +111,44 @@ def rescore_gpqa(run):
 SAMPLING = dict(temperature=0.7, top_k=40, top_p=0.95, repetition_penalty=1.05)
 
 
-def generate(url, model, ids, limit, budget=None):
+def loop_diagnostics(choice, tok, budget):
+    from anti.collect import boundary
+
+    ids = choice.get("token_ids")
+    if not isinstance(ids, list):
+        raise RuntimeError(
+            "vLLM must return generated token IDs for the AntiDoom probe"
+        )
+    close = tok.convert_tokens_to_ids("</think>")
+    closed = close in ids
+    if closed != ("</think>" in choice["text"]):
+        raise RuntimeError("Mismatched reasoning boundary in token IDs and text")
+    length = ids.index(close) if closed else len(ids)
+    prefix = boundary(ids[:length], tok)
+    return dict(
+        reasoning_tokens=length,
+        reached_budget=length >= budget,
+        loop_start_token=len(prefix) if prefix else None,
+    )
+
+
+def loop_summary(results):
+    loops = [r for r in results if r["loop_start_token"] is not None]
+    return dict(
+        loops=len(loops),
+        loop_rate=len(loops) / len(results),
+        loops_after_4000=sum(r["loop_start_token"] > 4000 for r in loops),
+        loops_after_20000=sum(r["loop_start_token"] > 20000 for r in loops),
+        reached_budget=sum(r["reached_budget"] for r in results),
+        loops_at_budget=sum(r["reached_budget"] for r in loops),
+        loops_with_invalid_answer=sum(r["invalid"] for r in loops),
+        loops_with_correct_answer=sum(r["correct"] for r in loops),
+        mean_reasoning_tokens=sum(r["reasoning_tokens"] for r in results)
+        / len(results),
+    )
+
+
+def generate(url, model, ids, limit, budget=None, probe_tok=None):
     body = dict(
         model=model,
         prompt=ids,
@@ -121,6 +158,8 @@ def generate(url, model, ids, limit, budget=None):
         skip_special_tokens=False,
         stop=["<|im_end|>"],
     )
+    if probe_tok is not None:
+        body["return_token_ids"] = True
     if budget is not None:
         body["thinking_token_budget"] = budget
     req = Request(
@@ -136,6 +175,9 @@ def generate(url, model, ids, limit, budget=None):
     if not valid or "<think>" in answer or "</think>" in answer:
         answer = ""
     return dict(
+        **(
+            loop_diagnostics(choice, probe_tok, budget) if probe_tok is not None else {}
+        ),
         response=answer.strip(),
         finish=choice["finish_reason"],
         reasoning_closed=bool(end),
@@ -175,7 +217,10 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--workers", type=int)
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--anti-probe", action="store_true")
     a = parser.parse_args()
+    if a.anti_probe and a.task != "gpqa":
+        parser.error("--anti-probe requires gpqa")
     if a.limit is None:
         a.limit = 65536 if a.task == "gpqa" else 24000
     a.thinking_token_budget = None
@@ -183,6 +228,16 @@ def main():
     with urlopen(url + "/models", timeout=10) as response:
         served = next(m for m in json.load(response)["data"] if m["id"] == a.model)
     tok = AutoTokenizer.from_pretrained(a.model, revision=a.revision)
+    probe_tok = tok if a.anti_probe else None
+    if a.anti_probe:
+        from anti.collect import boundary
+
+        a.detector = Path("anti-revision").read_text().strip()
+        check = tok.encode(
+            " I must check the same calculation again." * 32, add_special_tokens=False
+        )
+        if not boundary(check, tok):
+            raise RuntimeError("AntiDoom did not recognize the synthetic repetition")
     source = Path("google-research/instruction_following_eval/data/input_data.jsonl")
     if a.task == "ifeval":
         with source.open(encoding="utf-8") as records:
@@ -220,7 +275,7 @@ def main():
             raise ValueError("Increase MAX_LEN on the server or lower MAX_TOKENS")
         prompts.append(ids)
     if a.thinking_token_budget is not None:
-        probe = generate(url, a.model, prompts[0], 16, 8)
+        probe = generate(url, a.model, prompts[0], 16, 8, probe_tok)
         if not probe["reasoning_closed"]:
             raise RuntimeError(
                 "vLLM did not close the short reasoning probe. Restart with the updated serve8 launcher."
@@ -230,7 +285,8 @@ def main():
     )
     from datetime import datetime
 
-    out = Path("results") / f"{a.task}-thinking-{datetime.now():%Y%m%d-%H%M%S}"
+    name = "gpqa-probe" if a.anti_probe else a.task
+    out = Path("results") / f"{name}-thinking-{datetime.now():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True)
     (out / "settings.json").write_text(
         json.dumps(
@@ -245,16 +301,26 @@ def main():
         ThreadPoolExecutor(a.workers) as pool,
     ):
         futures = {
-            pool.submit(generate, url, a.model, p, a.limit, a.thinking_token_budget): i
+            pool.submit(
+                generate, url, a.model, p, a.limit, a.thinking_token_budget, probe_tok
+            ): i
             for i, p in enumerate(prompts)
         }
         try:
-            for future in tqdm(as_completed(futures), total=len(rows), desc=a.task):
+            bar = tqdm(as_completed(futures), total=len(rows), desc=name)
+            for future in bar:
                 i = futures[future]
                 result = dict(index=i, prompt=rows[i]["prompt"], **future.result())
                 if a.task == "gpqa":
                     result.update(grade_gpqa(result, rows[i]))
                 results.append(result)
+                if a.anti_probe:
+                    current = loop_summary(results)
+                    bar.set_postfix(
+                        loops=current["loops"],
+                        budget=current["reached_budget"],
+                        refresh=False,
+                    )
                 print(json.dumps(result, ensure_ascii=False), file=log, flush=True)
         finally:
             for f in futures:
@@ -271,6 +337,8 @@ def main():
         stats.update(score_ifeval(source, results, out))
     else:
         stats.update(gpqa_scores(results))
+        if a.anti_probe:
+            stats.update(loop_summary(results))
     report = json.dumps(stats, indent=2)
     print(report)
     (out / "scores.json").write_text(report + "\n")

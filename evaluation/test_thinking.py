@@ -4,12 +4,73 @@ import json
 import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
-from evaluation.thinking import generate, gpqa_rows, gpqa_choice, rescore_gpqa
+from evaluation.thinking import (
+    loop_summary,
+    generate,
+    gpqa_rows,
+    gpqa_choice,
+    rescore_gpqa,
+)
 
 
 class ThinkingTest(unittest.TestCase):
+    def test_gpqa_probe(self):
+        tok = Mock()
+        tok.convert_tokens_to_ids.return_value = 124902
+        response = dict(
+            choices=[
+                dict(
+                    text="hidden</think>B",
+                    token_ids=[7, 8, 124902, 9],
+                    finish_reason="stop",
+                )
+            ],
+            usage=dict(completion_tokens=4),
+        )
+        with (
+            patch(
+                "evaluation.thinking.urlopen",
+                return_value=io.BytesIO(json.dumps(response).encode()),
+            ) as send,
+            patch("anti.collect.boundary", return_value=[7, 8]) as detect,
+        ):
+            result = generate("http://localhost/v1", "test", [124901], 1027, 2, tok)
+        detect.assert_called_once_with([7, 8], tok)
+        payload = json.loads(send.call_args.args[0].data)
+        self.assertTrue(payload["return_token_ids"])
+        self.assertEqual(payload["thinking_token_budget"], 2)
+        self.assertEqual(result["response"], "B")
+        self.assertEqual(result["loop_start_token"], 2)
+        self.assertTrue(result["reached_budget"])
+        self.assertNotIn("hidden", json.dumps(result))
+        self.assertNotIn("token_ids", result)
+
+    def test_probe_counts(self):
+        rows = [
+            dict(
+                loop_start_token=start,
+                reasoning_tokens=n,
+                reached_budget=n >= 64511,
+                invalid=invalid,
+                correct=correct,
+            )
+            for start, n, invalid, correct in [
+                (4000, 4001, False, True),
+                (20001, 64511, True, False),
+                (None, 64511, False, True),
+            ]
+        ]
+        report = loop_summary(rows)
+        self.assertEqual(report["loops"], 2)
+        self.assertEqual(report["loops_after_4000"], 1)
+        self.assertEqual(report["loops_after_20000"], 1)
+        self.assertEqual(report["reached_budget"], 2)
+        self.assertEqual(report["loops_at_budget"], 1)
+        self.assertEqual(report["loops_with_invalid_answer"], 1)
+        self.assertEqual(report["loops_with_correct_answer"], 1)
+
     def test_gpqa_csv(self):
         header = "Question,Correct Answer,Incorrect Answer 1,Incorrect Answer 2,Incorrect Answer 3\n"
         data = (
