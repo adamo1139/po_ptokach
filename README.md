@@ -36,7 +36,7 @@ separate. An interrupted shard restarts from its beginning.
 The sampler shuffles the list of raw JSON shards with seed 42. It opens
 one at a time, filtering and tokenizing as it reads. It stops at the first
 batch with enough qualifying tokens, then shuffles the
-selected conversations locally and trims to exactly 1B targets. Network usage
+selected conversations locally and trims to exactly 2B targets. Network usage
 depends on the rejection rate and read-ahead. The progress bar shows JSON
 bytes consumed this run, excluding cached shards and transport overhead.
 
@@ -45,7 +45,7 @@ or underrepresented. Use `--fraction 0.5` to randomly consider half the rows
 in each shard for broader coverage at the cost of more network traffic.
 The manifest records the visited shards. The compressed token cache under
 `pool/` resumes by shard with the same seed, revisions, fraction and budget.
-The final files take about 5 GB. Allow another 5 GB plus headroom for the
+The final files take about 10 GB. Allow another 5 GB plus headroom for the
 cache, which can be removed after verifying the output.
 
 Keep only conversations with at least one assistant turn and nonblank reasoning
@@ -58,7 +58,7 @@ The [dataset terms](DATASET.md) include a noncommercial restriction.
 
 ```bash
 hf auth login
-hf upload RockTheBoat/po_ptokach data . --repo-type dataset
+hf upload RockTheBoat/po_ptokach data/2b 2b --repo-type dataset
 ```
 
 ## Eight-GPU machine
@@ -87,7 +87,7 @@ assert all(t is not None and torch.isfinite(t).all() for t in (out, q.grad, k.gr
 print("Packed BF16 FA2 forward and backward passed")
 PY
 export NCCL_P2P_LEVEL=SYS
-hf download RockTheBoat/po_ptokach --repo-type dataset --local-dir data
+hf download RockTheBoat/po_ptokach --repo-type dataset --include '2b/*' --local-dir data
 nvidia-smi topo -m
 OMP_NUM_THREADS=1 python -m unittest -v test_fast
 torchrun --standalone --nproc-per-node=8 probe.py
@@ -96,7 +96,7 @@ torchrun --standalone --nproc-per-node=8 train.py --benchmark 16
 
 The probe times synthetic all-reduces. The benchmark runs the first real round,
 including the sharded outer update, without checkpoint writes. It discards the
-result. A 12-hour run needs 23,149 aggregate targets/s including I/O. Allow
+result. A 12-hour run needs 46,297 aggregate targets/s including I/O. Allow
 extra time for loading, checkpoints and export. The first round has more tokens
 than an average round. Use its tokens/s, not a fixed seconds-per-round cutoff.
 GPU throughput and 24 GiB fit still need measurement. A cold run includes
@@ -131,7 +131,7 @@ To test the Triton convolution on CPU, run
 
 
 ```bash
-torchrun --standalone --nproc-per-node=8 train.py --out runs/base
+torchrun --standalone --nproc-per-node=8 train.py --out runs/base-2b
 ```
 
 ### CMuon inside MuLoCo
@@ -154,11 +154,11 @@ previous shared snapshot and the worker mean, then all-gather new weights.
 Only the outer snapshot and velocity are sharded. Local optimizer states persist.
 The default inner LR uses square-root scaling from the first AdamW SFT phase
 in [LFM3 Table 9](https://arxiv.org/pdf/2612.00514#page=19).
-The mean global batch is 1B / 1152 ≈ 868,056 tokens per local optimizer step
+The mean global batch is 2B / 2304 ≈ 868,056 tokens per local optimizer step
 across eight workers. The 16-step outer interval does not multiply this count.
 This gives a shared base LR estimate of `1.8e-5 * sqrt(868055.56 / 12600000)`.
 Override the target with `--lr`. The default warms up from 7.38212e-8 on step 1 to 4.72456e-6
-on step 64, then stays constant through step 1152. Syncs and the stage transition preserve the schedule. CMuon applies [RMS matching](https://arxiv.org/pdf/2502.16982#page=4) once per
+on step 64, then stays constant through step 2304. Syncs and the stage transition preserve the schedule. CMuon applies [RMS matching](https://arxiv.org/pdf/2502.16982#page=4) once per
 projection, multiplying the base by `0.2 * sqrt(max(rows, cols))` for the
 orthogonalized update. This yields coefficients of 4.276e-5 for 2048-square
 projections and 8.281e-5 for 7680-wide MLP matrices. Use `--muon-lr` only to
@@ -166,11 +166,11 @@ override the base before this multiplier, leaving AdamW at `--lr`. The outer LR 
 
 | Stage | Targets | Local steps | Sync rounds | Packs per step per GPU | Reasoning weight | User weight |
 |---|---:|---:|---:|---:|---:|---:|
-| 1 | 700,000,000 | 768 | 48 | 6–7 | 1 | 0.2 |
-| 2 | 300,000,000 | 384 | 24 | 5–6 | 0.05 | 0.2 |
+| 1 | 1,400,000,000 | 1536 | 96 | 6–7 | 1 | 0.2 |
+| 2 | 600,000,000 | 768 | 48 | 5–6 | 0.05 | 0.2 |
 
-Each pack has 16,384 targets except for one short tail per worker at 700M,
-800M, 900M and 1B. Stage 2 has three equal 100M segments of eight rounds each.
+Each pack has 16,384 targets except for one short tail per worker at 1.4B,
+1.6B, 1.8B and 2B. Stage 2 has three equal 200M segments of 16 rounds each.
 At seven packs the machine consumes 917,504 tokens per update. Each independent
 worker uses 114,688 of those. The scheduler varies accumulation to finish both
 stages on full sync boundaries. Sum weighted cross-entropy and divide by the number
@@ -192,15 +192,13 @@ Each includes BF16 weights, config and tokenizer. Allow about 10 GB total.
 
 | Global targets | Step | Round | Directory under --out |
 |---:|---:|---:|---|
-| 800,000,000 | 896 | 56 | `800m/` |
-| 900,000,000 | 1024 | 64 | `900m/` |
-| 1,000,000,000 | 1152 | 72 | `final/` |
+| 1,600,000,000 | 1792 | 112 | `1600m/` |
+| 1,800,000,000 | 2048 | 128 | `1800m/` |
+| 2,000,000,000 | 2304 | 144 | `final/` |
 
 There are no rolling saves, optimizer files, RNG snapshots or duplicate final
-exports. An interruption before 800M leaves no checkpoint. These exports
-cannot resume MuLoCo exactly. The legacy `--resume` reader only supports old
-full-state checkpoints through step 768 with matching settings and a fresh
-output directory. Benchmarks never save.
+exports. An interruption before 1.6B leaves no checkpoint. These exports
+cannot resume MuLoCo exactly. Old 1B full-state checkpoints are incompatible with this dataset. Benchmarks never save.
 
 ## Weights & Biases
 
@@ -210,7 +208,9 @@ Rank zero logs one run to `loopy pica` under the default account or
 zero loss and pre-clip gradient norm, LR, user and reasoning weights and aggregate token counts.
 Each worker clips the accumulated gradient L2 norm to 3.0 before the optimizer step.
 Live throughput (`train/estimated_tokens_s`) divides global batch tokens by rank
-zero's step time. Use `round/tokens_s` for measured throughput across workers.
+zero's step time. Live MFU (`train/estimated_mfu_pct`) uses that worker's
+packed attention and dense FLOPs for the current step. Both exclude outer sync.
+Use `round/tokens_s` for measured throughput across workers.
 At each outer update, `round/loss` is the weighted loss summed across all
 workers divided by the round's total target count. Throughput includes outer
 synchronization and excludes checkpoint writes. The estimated `round/mfu_pct` uses

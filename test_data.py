@@ -192,7 +192,7 @@ class DataTest(unittest.TestCase):
 
     def test_budget(self):
         rounds, limit = budget(2)
-        self.assertEqual(rounds, 72)
+        self.assertEqual(rounds, 144)
         self.assertAlmostEqual(rounds * (16 * limit + 2), 43200)
 
     def test_schedule(self):
@@ -208,20 +208,20 @@ class DataTest(unittest.TestCase):
             for blocks in zip(*(x[2] for x in updates), strict=True):
                 for start, n in blocks:
                     self.assertEqual(cursor, start)
-                    self.assertEqual(weight, 1 if cursor < 700_000_000 else 0.05)
+                    self.assertEqual(weight, 1 if cursor < 1_400_000_000 else 0.05)
                     cursor += n
             if step % SYNC == 0 and cursor in EXPORTS:
                 saves[step] = (cursor, EXPORTS[cursor])
-            if step == 768:
-                self.assertEqual(cursor, 700_000_000)
-        self.assertEqual(cursor, 10**9)
-        self.assertEqual(step, 1152)
+            if step == 1536:
+                self.assertEqual(cursor, 1_400_000_000)
+        self.assertEqual(cursor, 2_000_000_000)
+        self.assertEqual(step, 2304)
         self.assertEqual(
             saves,
             {
-                896: (800_000_000, "800m"),
-                1024: (900_000_000, "900m"),
-                1152: (1_000_000_000, "final"),
+                1792: (1_600_000_000, "1600m"),
+                2048: (1_800_000_000, "1800m"),
+                2304: (2_000_000_000, "final"),
             },
         )
 

@@ -158,8 +158,8 @@ class ResumeTest(unittest.TestCase):
         from packed import schedule
 
         rates = [learning_rate(step) for step, _, _ in schedule(0)]
-        self.assertEqual(len(rates), 1152)
-        target = 1.8e-5 * (1_000_000_000 / 1152 / 12_600_000) ** 0.5
+        self.assertEqual(len(rates), 2304)
+        target = 1.8e-5 * (2_000_000_000 / 2304 / 12_600_000) ** 0.5
         self.assertAlmostEqual(rates[63], target, places=15)
         for step, rate in enumerate(rates[:64], 1):
             self.assertAlmostEqual(rate, step * target / 64, places=14)
@@ -235,7 +235,7 @@ class ExportTest(unittest.TestCase):
         model.config.use_cache = False
         tok = Mock()
         with tempfile.TemporaryDirectory() as d:
-            folder = Path(d) / "800m"
+            folder = Path(d) / "1600m"
             tok.save_pretrained.side_effect = OSError("disk full")
             with self.assertRaises(OSError):
                 export_weights(folder, model, tok)
@@ -256,7 +256,7 @@ class ExportTest(unittest.TestCase):
 
     def test_mfu(self):
         from types import SimpleNamespace
-        from train import attention_flops, mfu_percent
+        from train import attention_flops, mfu_percent, step_estimates
 
         cfg = SimpleNamespace(
             layer_types=["conv", "full_attention", "sliding_attention"],
@@ -267,6 +267,9 @@ class ExportTest(unittest.TestCase):
         pos = torch.tensor([[0, 1, 2, 0, 1]])
         self.assertEqual(attention_flops(cfg, pos), 12 * 4 * 8 * (9 + 8))
         self.assertAlmostEqual(mfu_percent(320e12, 2, 80), 25.0)
+        throughput, pct = step_estimates(10_000, 1_000_000_000, 20e12, 2, 80)
+        self.assertEqual(throughput, 40_000)
+        self.assertAlmostEqual(pct, 50.0)
 
 
 class TrackingTest(unittest.TestCase):

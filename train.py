@@ -21,6 +21,7 @@ from packed import (
     SYNC,
     STAGES,
     SEGMENTS,
+    TOTAL_TOKENS,
     EXPORTS,
     schedule,
 )
@@ -29,7 +30,7 @@ from prepare import FILTER, MODEL
 # LFM3 technical report, Table 9, first text SFT phase (AdamW).
 # SEGMENTS counts global tokens per segment, independent of outer sync frequency.
 TOTAL_STEPS = sum(steps for _, steps, _ in SEGMENTS)
-MEAN_BATCH_TOKENS = sum(tokens for tokens, _, _ in SEGMENTS) / TOTAL_STEPS
+MEAN_BATCH_TOKENS = TOTAL_TOKENS / TOTAL_STEPS
 DEFAULT_LR = 1.8e-5 * math.sqrt(MEAN_BATCH_TOKENS / 12_600_000)
 WARMUP_STEPS = 64
 MAX_GRAD_NORM = 3.0
@@ -99,6 +100,13 @@ def mfu_percent(flops, seconds, peak_tflops):
     return 100 * flops / (seconds * WORKERS * peak_tflops * 1e12)
 
 
+def step_estimates(count, params, attention, seconds, peak_tflops):
+    """Extrapolate rank zero's work without synchronizing independent workers."""
+    throughput = count * WORKERS / seconds
+    flops = (6 * params * count + attention) * WORKERS
+    return throughput, mfu_percent(flops, seconds, peak_tflops)
+
+
 def restore(folder, inner, outer, settings):
     state = torch.load(
         folder / f"rank-{outer.rank}.pt",
@@ -134,10 +142,12 @@ def verify_packing(model):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", type=Path, default=Path("data"))
-    parser.add_argument("--out", type=Path, default=Path("runs/base"))
+    parser.add_argument("--data", type=Path, default=Path("data/2b"))
+    parser.add_argument("--out", type=Path, default=Path("runs/base-2b"))
     parser.add_argument(
-        "--resume", type=Path, help="Legacy full-state checkpoint through step 768 only"
+        "--resume",
+        type=Path,
+        help="Full-state checkpoint with matching dataset and settings only",
     )
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument(
@@ -208,10 +218,10 @@ def main():
         or meta["model"] != MODEL
         or meta["tokenizer"] != MODEL
         or meta["model_revision"] != meta["tokenizer_revision"]
-        or meta["tokens"] != 10**9
+        or meta["tokens"] != TOTAL_TOKENS
     ):
         raise ValueError(
-            "Expected 1B LFM3 Base targets with reasoning on every assistant turn"
+            "Expected 2B LFM3 Base targets with reasoning on every assistant turn"
         )
     if args.resume and not (args.resume / "complete").exists():
         raise ValueError("Incomplete checkpoint")
@@ -262,7 +272,7 @@ def main():
     start = restore(args.resume, inner, outer, settings) if args.resume else 0
     if start > SEGMENTS[0][1]:
         raise ValueError(
-            "Legacy checkpoints after step 768 use incompatible packing boundaries"
+            "Legacy checkpoints after the first stage use incompatible packing boundaries"
         )
     steps = TOTAL_STEPS
     params = sum(p.numel() for p in model.parameters())
@@ -298,14 +308,16 @@ def main():
         if step <= start:
             continue
         step_begin = time.monotonic()
+        step_attention = 0
         consumed += count * WORKERS
         total = torch.zeros((), device="cuda")
         for offset, n in blocks:
             if args.cuda_graphs:
                 torch.compiler.cudagraph_mark_step_begin()
             batch = data.block(offset, n, weight)
-            local_attention += attention_flops(model.config, batch["position_ids"])
+            step_attention += attention_flops(model.config, batch["position_ids"])
             total += backward(model, batch, count, args.chunk, loss_fn)
+        local_attention += step_attention
         norm = clip_gradients(model)
         lr = learning_rate(step, args.lr)
         muon_lr = learning_rate(step, args.muon_lr)
@@ -314,12 +326,18 @@ def main():
         metrics = {}
         if rank == 0:
             loss_value, pre_clip = total.item(), norm.item()
-            # No extra collective between outer updates. All workers have equal token counts.
-            throughput = count * WORKERS / (time.monotonic() - step_begin)
+            throughput, step_mfu = step_estimates(
+                count,
+                params,
+                step_attention,
+                time.monotonic() - step_begin,
+                args.peak_tflops,
+            )
             metrics = {
                 "train/rank0_loss": loss_value,
                 "train/rank0_grad_norm": pre_clip,
                 "train/estimated_tokens_s": throughput,
+                "train/estimated_mfu_pct": step_mfu,
                 "train/lr": lr,
                 "train/muon_base_lr": muon_lr,
                 "train/tokens": tokens_seen,
@@ -329,7 +347,7 @@ def main():
             }
             print(
                 f"{step}/{steps} lr={lr:.6g} local_loss={loss_value:.5f} "
-                f"grad_norm_pre_clip={pre_clip:.4f} throughput {throughput:,.0f} tok/s (est.)",
+                f"grad_norm_pre_clip={pre_clip:.4f} throughput {throughput:,.0f} tok/s MFU {step_mfu:.2f}% (est.)",
                 flush=True,
             )
         if step % SYNC == 0 or step - start == trial:
