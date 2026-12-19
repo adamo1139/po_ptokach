@@ -11,8 +11,31 @@ def nesterov(snapshot, velocity, mean, lr, momentum):
     snapshot.add_(delta, alpha=-lr).add_(velocity, alpha=-lr * momentum)
 
 
+def batched_muon(params, residuals, buffers, lr):
+    """Same Newton-Schulz polynomial as torch.optim.Muon, one norm per matrix."""
+    grads = [p.grad for p in params]
+    torch._foreach_lerp_(buffers, grads, 1 - 0.95)
+    g = torch.stack(torch._foreach_lerp(grads, buffers, 0.95))
+    rows, cols = g.shape[-2:]
+    if rows > cols:
+        g = g.transpose(1, 2)
+    g.div_(torch.linalg.vector_norm(g, dim=(-2, -1), keepdim=True).clamp_min_(1e-7))
+    for _ in range(5):
+        gram = torch.bmm(g, g.transpose(1, 2))
+        poly = torch.baddbmm(gram, gram, gram, beta=-4.775, alpha=2.0315)
+        g = torch.baddbmm(g, poly, g, beta=3.4445)
+    if rows > cols:
+        g = g.transpose(1, 2)
+    adjusted = lr * 0.2 * max(rows, cols) ** 0.5
+    for p, low, update in zip(params, residuals, g.unbind()):
+        x = p.float().add_(low).mul_(1 - lr * 0.01).add_(update, alpha=-adjusted)
+        p.copy_(x)
+        low.copy_(x.sub_(p))
+        p.grad = None
+
+
 class Local:
-    def __init__(self, model):
+    def __init__(self, model, batch_size=1, fused_adam=False):
         excluded = {
             model.get_input_embeddings().weight,
             model.get_output_embeddings().weight,
@@ -27,14 +50,38 @@ class Local:
         # Keep low bits of matrix weights separately so small updates survive BF16 rounding.
         self.low = [torch.zeros_like(p) for p in self.matrices]
         self.momentum = [torch.zeros_like(p) for p in self.matrices]
+        if batch_size < 1:
+            raise ValueError("Muon batch size must be positive")
+        groups = {}
+        for i, p in enumerate(self.matrices):
+            groups.setdefault(p.shape, []).append(i)
+        self.groups = [
+            indices[j : j + batch_size]
+            for indices in groups.values()
+            for j in range(0, len(indices), batch_size)
+        ]
         self.master = [p.detach().float().clone() for p in self.other]
         self.adam = torch.optim.AdamW(
-            self.master, betas=(0.9, 0.95), weight_decay=0, foreach=False
+            self.master,
+            betas=(0.9, 0.95),
+            weight_decay=0,
+            foreach=False,
+            fused=fused_adam,
         )
 
     @torch.no_grad()
     def step(self, lr):
-        for p, low, buf in zip(self.matrices, self.low, self.momentum):
+        for group in self.groups:
+            if len(group) > 1:
+                batched_muon(
+                    [self.matrices[i] for i in group],
+                    [self.low[i] for i in group],
+                    [self.momentum[i] for i in group],
+                    lr,
+                )
+                continue
+            i = group[0]
+            p, low, buf = self.matrices[i], self.low[i], self.momentum[i]
             x = p.float().add_(low)
             muon(
                 [x],

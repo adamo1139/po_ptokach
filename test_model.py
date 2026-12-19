@@ -4,7 +4,7 @@ from transformers import Lfm3Config, Lfm3ForCausalLM
 from network import forward, backward, isolate_convolutions
 
 
-def tiny():
+def tiny(isolate=True):
     torch.manual_seed(1)
     cfg = Lfm3Config(
         hidden_size=32,
@@ -21,7 +21,8 @@ def tiny():
     )
     cfg._attn_implementation = "eager"
     model = Lfm3ForCausalLM(cfg)
-    isolate_convolutions(model)
+    if isolate:
+        isolate_convolutions(model)
     return model
 
 
@@ -194,7 +195,7 @@ class TrackingTest(unittest.TestCase):
             self.assertIsNone(start_tracking(1, {}, folder))
             init.assert_not_called()
             start_tracking(0, {}, folder)
-            self.assertEqual(init.call_args.kwargs["project"], "zakrecona_sroka")
+            self.assertEqual(init.call_args.kwargs["project"], "zakrecona strona")
             self.assertEqual(init.call_args.kwargs["id"], "previous")
             self.assertEqual(init.call_args.kwargs["resume"], "allow")
             start_tracking(0, {}, folder, 64)

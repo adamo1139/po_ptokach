@@ -1,4 +1,4 @@
-# po_ptokach
+# zakrecona strona
 
 Full-parameter fine-tuning of [LiquidAI/LFM3-1.7B-Base](https://huggingface.co/LiquidAI/LFM3-1.7B-Base)
 on a random sample from [Step-3.5-Flash-SFT](https://huggingface.co/datasets/stepfun-ai/Step-3.5-Flash-SFT).
@@ -67,10 +67,11 @@ Use a CUDA-enabled torch wheel and matching CUDA toolkit. Install a matching
 FlashAttention 2 build on this machine. Compiling it requires nvcc.
 
 ```bash
-uv pip install packaging ninja psutil setuptools wheel
+uv pip install packaging ninja psutil setuptools wheel liger-kernel==0.8.7
 uv pip install --no-build-isolation 'flash-attn>=2.8,<3'
 hf download RockTheBoat/po_ptokach --repo-type dataset --local-dir data
 nvidia-smi topo -m
+OMP_NUM_THREADS=1 python -m unittest -v test_fast
 torchrun --standalone --nproc-per-node=8 probe.py
 torchrun --standalone --nproc-per-node=8 train.py --benchmark 64
 ```
@@ -80,8 +81,37 @@ including the sharded outer update, without checkpoint writes. It discards the
 result. A 12-hour run needs 23,149 aggregate targets/s including I/O. Allow
 extra time for loading, checkpoints and export. The first round has more tokens
 than an average round. Use its tokens/s, not a fixed seconds-per-round cutoff.
-No measured GPU throughput or 24 GiB fit is claimed. Try a smaller logits
-`--chunk` if cross-entropy peaks too high.
+GPU throughput and 24 GiB fit still need measurement. A cold run includes
+compilation overhead. Compare a second round (`--benchmark 128`) and the
+highest allocated memory across workers (`round/max_peak_GiB`).
+
+### Kernel settings
+
+The defaults use FlashAttention 2, BF16, compiled decoder layers, Liger
+RMSNorm and SwiGLU, Liger fused linear cross-entropy, a packed Triton width-7
+depthwise convolution, batched Muon and fused AdamW. The fused loss projects
+each distinct loss-weight group separately with sum reduction. This preserves
+the denominator and avoids materializing the full sequence's logits.
+The convolution checks conversation IDs in both forward and backward.
+The standard parameter names are retained for export. Use the same kernel
+settings when resuming a checkpoint.
+
+| Benchmark option | Effect |
+|---|---|
+| `--no-compile` | Run decoder layers eagerly |
+| `--no-liger` | Use PyTorch RMSNorm and SwiGLU |
+| `--no-fused-loss --chunk 512` | Use chunked PyTorch cross-entropy |
+| `--no-triton-conv` | Clear history with zero gaps in the PyTorch convolution path |
+| `--muon-batch 1` | Update one matrix at a time instead of up to four of the same shape |
+| `--no-fused-adam` | Use ordinary AdamW for non-Muon parameters |
+| `--keep-layers 1` | Retain activations for the last block and checkpoint the rest. Default 0 checkpoints all blocks to limit VRAM at 16k |
+| `--cuda-graphs` | Request graph capture via Inductor reduce-overhead mode. Variable layouts may skip capture or use extra memory |
+| `--no-triton-conv --cudnn-benchmark` | Allow cuDNN algorithm tuning when PyTorch dispatches to cuDNN |
+
+For a reference run without Liger, use both `--no-liger --no-fused-loss`.
+To test the Triton convolution on CPU, run
+`TRITON_INTERPRET=1 OMP_NUM_THREADS=1 python -m unittest test_fast.FastPath.test_conv`.
+
 
 ```bash
 torchrun --standalone --nproc-per-node=8 train.py --out runs/base
@@ -117,9 +147,9 @@ older datasets with `prepare.py` to produce `loss_types.bin`.
 Conversation starts reset positions and insert an EOS input to predict the first
 token. Long conversations can span blocks, with one predecessor token carried
 over and no cached context. FlashAttention gets variable-length boundaries.
-Convolution branches insert zero gaps to clear their history. Startup checks
+Convolution branches reset history at each conversation. Startup checks
 that changing the first conversation leaves the next hidden states unchanged.
-Activation checkpointing and chunked output projection limit memory.
+Activation checkpointing and fused output projection limit memory.
 
 Resume checkpoints contain all eight local states and the shared model. Expect
 roughly 90 GB per checkpoint, every six rounds by default, with no pruning.
@@ -130,7 +160,7 @@ The final weights and tokenizer stay local under `final/`.
 ## Weights & Biases
 
 Run `wandb login` on the training host or set `WANDB_API_KEY` in the environment.
-Rank zero logs one run to `zakrecona_sroka` under the default account or
+Rank zero logs one run to `zakrecona strona` under the default account or
 `WANDB_ENTITY`. Benchmarks get separate runs. Each local update records rank
 zero loss and gradient norm, LR, user and reasoning weights and aggregate token counts.
 At each outer update, `round/loss` is the weighted loss summed across all

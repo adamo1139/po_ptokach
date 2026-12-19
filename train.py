@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from muloco import Local, Outer
-from network import backward, forward, isolate_convolutions
+from network import backward, forward, configure_model, fused_loss
 from packed import USER_WEIGHT, CONTEXT, Packed, WORKERS, SYNC, STAGES, schedule
 from prepare import FILTER, MODEL
 
@@ -31,7 +31,7 @@ def start_tracking(rank, settings, resume=None, benchmark=0):
     prior = resume / "wandb_id" if resume and not benchmark else None
     run_id = prior.read_text().strip() if prior and prior.exists() else None
     return wandb.init(
-        project="zakrecona_sroka",
+        project="zakrecona strona",
         job_type="benchmark" if benchmark else "train",
         config=dict(
             **settings,
@@ -121,9 +121,37 @@ def main():
         default=0,
         help="Local steps before one trial sync, no writes",
     )
+    for flag in ("compile", "liger", "fused-loss", "triton-conv", "fused-adam"):
+        parser.add_argument(
+            "--" + flag, action=argparse.BooleanOptionalAction, default=True
+        )
+    parser.add_argument(
+        "--cuda-graphs",
+        action="store_true",
+        help="Request CUDA graphs via Inductor reduce-overhead mode",
+    )
+    parser.add_argument(
+        "--cudnn-benchmark",
+        action="store_true",
+        help="Autotune eligible cuDNN convolutions in the reference path",
+    )
+    parser.add_argument("--muon-batch", type=int, default=4)
+    parser.add_argument(
+        "--keep-layers",
+        type=int,
+        default=0,
+        help="Last N layers to retain without activation checkpointing",
+    )
     parser.add_argument("--chunk", type=int, default=512)
     parser.add_argument("--save-rounds", type=int, default=6)
     args = parser.parse_args()
+    if min(args.chunk, args.save_rounds, args.muon_batch) < 1 or args.keep_layers < 0:
+        parser.error("Invalid chunk, save interval, Muon batch or retained layer count")
+    if args.cuda_graphs and not args.compile:
+        parser.error("--cuda-graphs requires --compile")
+    if args.cudnn_benchmark and args.triton_conv:
+        parser.error("--cudnn-benchmark requires --no-triton-conv")
+    torch.backends.cudnn.benchmark = args.cudnn_benchmark
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl")
     rank = dist.get_rank()
@@ -147,6 +175,15 @@ def main():
         raise FileExistsError(args.out)
     settings = dict(
         meta=meta,
+        compile_blocks=args.compile,
+        cuda_graphs=args.cuda_graphs,
+        cudnn_benchmark=args.cudnn_benchmark,
+        liger=args.liger,
+        fused_loss=args.fused_loss,
+        triton_conv=args.triton_conv,
+        fused_adam=args.fused_adam,
+        muon_batch=args.muon_batch,
+        keep_layers=args.keep_layers,
         user_weight=USER_WEIGHT,
         lr=args.lr,
         warmup_steps=WARMUP_STEPS,
@@ -162,10 +199,17 @@ def main():
         attn_implementation="flash_attention_2",
     ).cuda()
     model.config.use_cache = False
-    isolate_convolutions(model)
+    configure_model(
+        model,
+        triton_conv=args.triton_conv,
+        liger=args.liger,
+        compile_blocks=args.compile,
+        cuda_graphs=args.cuda_graphs,
+        keep_layers=args.keep_layers,
+    )
+    loss_fn = fused_loss() if args.fused_loss else None
     verify_packing(model)
-    model.activation_checkpointing_enable()
-    inner = Local(model)
+    inner = Local(model, batch_size=args.muon_batch, fused_adam=args.fused_adam)
     outer = Outer(inner, rank, WORKERS)
     start = restore(args.resume, inner, outer, settings) if args.resume else 0
     steps = sum(r for _, r, _ in STAGES) * SYNC
@@ -186,7 +230,11 @@ def main():
         consumed += count * WORKERS
         total = torch.zeros((), device="cuda")
         for offset, n in blocks:
-            total += backward(model, data.block(offset, n, weight), count, args.chunk)
+            if args.cuda_graphs:
+                torch.compiler.cudagraph_mark_step_begin()
+            total += backward(
+                model, data.block(offset, n, weight), count, args.chunk, loss_fn
+            )
         norm = torch.nn.utils.clip_grad_norm_(
             model.parameters(), 1.0, error_if_nonfinite=True
         )
@@ -216,6 +264,8 @@ def main():
             outer.sync(args.outer_lr, args.momentum)
             torch.cuda.synchronize()
             elapsed = time.monotonic() - begin
+            peak = torch.tensor(torch.cuda.max_memory_allocated(), device="cuda")
+            dist.reduce(peak, dst=0, op=dist.ReduceOp.MAX)
             dist.reduce(round_loss, dst=0)
             if rank == 0:
                 summary = dict(
@@ -223,6 +273,7 @@ def main():
                     sync_seconds=elapsed - local,
                     tokens=consumed,
                     tokens_s=consumed / elapsed,
+                    max_peak_GiB=peak.item() / 2**30,
                     rank0_peak_GiB=torch.cuda.max_memory_allocated() / 2**30,
                     loss=round_loss.item() / consumed,
                 )
