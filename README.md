@@ -64,15 +64,29 @@ hf upload RockTheBoat/po_ptokach data . --repo-type dataset
 ## Eight-GPU machine
 
 Use a stable Python 3.11 in a fresh venv. Transformers 5.24.1 can load
-precompiled FlashAttention 2 from Hugging Face Kernels for Torch 2.9/cu128.
+precompiled FlashAttention 2 from Hugging Face Kernels for Torch 2.14.1/cu132.
 The commands below refuse source builds. The optimized trainer still JITs
 other kernels at runtime. To avoid that too, pass `--no-compile --no-liger
 --no-fused-loss --no-triton-conv` to train.py.
 
 ```bash
-uv pip install --only-binary=:all: torch==2.9.0 --index-url https://download.pytorch.org/whl/cu128
+uv pip install --only-binary=:all: 'torch==2.14.1+cu132' --index https://download.pytorch.org/whl/cu132
 uv pip install --only-binary=:all: -r requirements.txt 'kernels>=0.18.2,<0.19' liger-kernel==0.8.7
-python -c 'from kernels import get_kernel; print(get_kernel("kernels-community/flash-attn2", version=3).flash_attn_varlen_func)'
+python - <<'PY'
+import torch
+from kernels import get_kernel
+
+print(torch.__version__, torch.version.cuda, torch.cuda.device_count())
+fa2 = get_kernel("kernels-community/flash-attn2", version=4)
+cu = torch.tensor([0, 64, 192], device="cuda", dtype=torch.int32)
+q, k, v = [torch.randn(192, 4, 128, device="cuda", dtype=torch.bfloat16,
+                       requires_grad=True) for _ in range(3)]
+out = fa2.flash_attn_varlen_func(q, k, v, cu, cu, 128, 128, causal=True)
+out.float().square().mean().backward()
+assert all(t is not None and torch.isfinite(t).all() for t in (out, q.grad, k.grad, v.grad))
+print("Packed BF16 FA2 forward and backward passed")
+PY
+export NCCL_P2P_LEVEL=SYS
 hf download RockTheBoat/po_ptokach --repo-type dataset --local-dir data
 nvidia-smi topo -m
 OMP_NUM_THREADS=1 python -m unittest -v test_fast
