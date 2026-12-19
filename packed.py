@@ -8,10 +8,14 @@ import torch
 
 CONTEXT = 16384
 WORKERS = 8
-SYNC = 64
+SYNC = 16
 USER_WEIGHT = 0.2
 # Separate tails align exact token milestones with full outer updates.
-STAGES = ((700_000_000, 12, 1.0),) + ((100_000_000, 2, 0.05),) * 3
+# Keep the token batches and LR schedule independent of synchronization frequency.
+SEGMENTS = ((700_000_000, 768, 1.0),) + ((100_000_000, 128, 0.05),) * 3
+if any(steps % SYNC for _, steps, _ in SEGMENTS):
+    raise ValueError("Each segment must end on a MuLoCo sync")
+STAGES = tuple((tokens, steps // SYNC, weight) for tokens, steps, weight in SEGMENTS)
 EXPORTS = {800_000_000: "800m", 900_000_000: "900m", 1_000_000_000: "final"}
 
 
@@ -20,10 +24,9 @@ def schedule(rank):
     if not 0 <= rank < WORKERS:
         raise ValueError(rank)
     base = step = 0
-    for tokens, rounds, weight in STAGES:
+    for tokens, steps, weight in SEGMENTS:
         per_worker = tokens // WORKERS
         packs = (per_worker + CONTEXT - 1) // CONTEXT
-        steps = rounds * SYNC
         for i in range(steps):
             batch = []
             for j in range(i * packs // steps, (i + 1) * packs // steps):

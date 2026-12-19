@@ -192,12 +192,13 @@ class DataTest(unittest.TestCase):
 
     def test_budget(self):
         rounds, limit = budget(2)
-        self.assertEqual(rounds, 18)
-        self.assertAlmostEqual(rounds * (64 * limit + 2), 43200)
+        self.assertEqual(rounds, 72)
+        self.assertAlmostEqual(rounds * (16 * limit + 2), 43200)
 
     def test_schedule(self):
         from packed import schedule, EXPORTS, SYNC
 
+        self.assertEqual(SYNC, 16)
         saves = {}
 
         cursor = 0
@@ -214,7 +215,7 @@ class DataTest(unittest.TestCase):
             if step == 768:
                 self.assertEqual(cursor, 700_000_000)
         self.assertEqual(cursor, 10**9)
-        self.assertEqual(step, 18 * 64)
+        self.assertEqual(step, 1152)
         self.assertEqual(
             saves,
             {

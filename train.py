@@ -20,6 +20,7 @@ from packed import (
     WORKERS,
     SYNC,
     STAGES,
+    SEGMENTS,
     EXPORTS,
     schedule,
 )
@@ -134,7 +135,7 @@ def main():
         "--benchmark",
         type=int,
         default=0,
-        help="Local steps before one trial sync, no writes",
+        help="Benchmark this many steps, syncing every 16 steps and at the end, no writes",
     )
     for flag in ("compile", "liger", "fused-loss", "triton-conv", "fused-adam"):
         parser.add_argument(
@@ -174,8 +175,9 @@ def main():
     if args.cudnn_benchmark and args.triton_conv:
         parser.error("--cudnn-benchmark requires --no-triton-conv")
     torch.backends.cudnn.benchmark = args.cudnn_benchmark
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("nccl")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl", device_id=device)
     rank = dist.get_rank()
     if dist.get_world_size() != WORKERS:
         raise ValueError("Requires eight GPUs")
@@ -236,11 +238,11 @@ def main():
     inner = Local(model, batch_size=args.muon_batch, fused_adam=args.fused_adam)
     outer = Outer(inner, rank, WORKERS)
     start = restore(args.resume, inner, outer, settings) if args.resume else 0
-    if start > 12 * SYNC:
+    if start > SEGMENTS[0][1]:
         raise ValueError(
             "Legacy checkpoints after step 768 use incompatible packing boundaries"
         )
-    steps = sum(r for _, r, _ in STAGES) * SYNC
+    steps = sum(n for _, n, _ in SEGMENTS)
     params = sum(p.numel() for p in model.parameters())
     run = start_tracking(
         rank,

@@ -91,7 +91,7 @@ hf download RockTheBoat/po_ptokach --repo-type dataset --local-dir data
 nvidia-smi topo -m
 OMP_NUM_THREADS=1 python -m unittest -v test_fast
 torchrun --standalone --nproc-per-node=8 probe.py
-torchrun --standalone --nproc-per-node=8 train.py --benchmark 64
+torchrun --standalone --nproc-per-node=8 train.py --benchmark 16
 ```
 
 The probe times synthetic all-reduces. The benchmark runs the first real round,
@@ -100,7 +100,7 @@ result. A 12-hour run needs 23,149 aggregate targets/s including I/O. Allow
 extra time for loading, checkpoints and export. The first round has more tokens
 than an average round. Use its tokens/s, not a fixed seconds-per-round cutoff.
 GPU throughput and 24 GiB fit still need measurement. A cold run includes
-compilation overhead. Compare a second round (`--benchmark 128`) and the
+compilation overhead. Compare a second round (`--benchmark 32`) and the
 highest allocated memory across workers (`round/max_peak_GiB`).
 
 ### Kernel settings
@@ -148,7 +148,7 @@ and model export retain the original parameter layout.
 
 Each worker has a full BF16 model and its own Muon momentum, low bits of
 matrix weights and FP32 AdamW state for embeddings, head, norms, convolution
-filters and other non-matrix parameters. Every 64 optimizer updates the workers
+filters and other non-matrix parameters. Every 16 optimizer updates the workers
 reduce-scatter FP32 weights, apply Nesterov to the difference between the
 previous shared snapshot and the worker mean, then all-gather new weights.
 Only the outer snapshot and velocity are sharded. Local optimizer states persist.
@@ -158,11 +158,11 @@ scaling. The outer LR is 0.7 and momentum is 0.6. There is no validation loop, a
 
 | Stage | Targets | Local steps | Sync rounds | Packs per step per GPU | Reasoning weight | User weight |
 |---|---:|---:|---:|---:|---:|---:|
-| 1 | 700,000,000 | 768 | 12 | 6–7 | 1 | 0.2 |
-| 2 | 300,000,000 | 384 | 6 | 5–6 | 0.05 | 0.2 |
+| 1 | 700,000,000 | 768 | 48 | 6–7 | 1 | 0.2 |
+| 2 | 300,000,000 | 384 | 24 | 5–6 | 0.05 | 0.2 |
 
 Each pack has 16,384 targets except for one short tail per worker at 700M,
-800M, 900M and 1B. Stage 2 has three equal 100M segments of two rounds each.
+800M, 900M and 1B. Stage 2 has three equal 100M segments of eight rounds each.
 At seven packs the machine consumes 917,504 tokens per update. Each independent
 worker uses 114,688 of those. The scheduler varies accumulation to finish both
 stages on full sync boundaries. Sum weighted cross-entropy and divide by the number
@@ -184,9 +184,9 @@ Each includes BF16 weights, config and tokenizer. Allow about 10 GB total.
 
 | Global targets | Step | Round | Directory under --out |
 |---:|---:|---:|---|
-| 800,000,000 | 896 | 14 | `800m/` |
-| 900,000,000 | 1024 | 16 | `900m/` |
-| 1,000,000,000 | 1152 | 18 | `final/` |
+| 800,000,000 | 896 | 56 | `800m/` |
+| 900,000,000 | 1024 | 64 | `900m/` |
+| 1,000,000,000 | 1152 | 72 | `final/` |
 
 There are no rolling saves, optimizer files, RNG snapshots or duplicate final
 exports. An interruption before 800M leaves no checkpoint. These exports

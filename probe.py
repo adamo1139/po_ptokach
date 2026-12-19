@@ -20,8 +20,9 @@ def main():
     parser.add_argument("--params", type=int, default=1_700_000_000)
     parser.add_argument("--repeats", type=int, default=5)
     a = parser.parse_args()
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("nccl")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl", device_id=device)
     world = dist.get_world_size()
     if world != WORKERS:
         raise ValueError("Launch one process on each of eight GPUs")
@@ -44,7 +45,7 @@ def main():
             rounds, limit = budget(seconds)
             print(
                 f"{dtype} {world} GPUs | median {seconds:.3f}s worst {max(times):.3f}s "
-                f"| {seconds * 1000 / 64:.1f} ms/update | {rounds} rounds "
+                f"| {seconds * 1000 / SYNC:.1f} ms/update | {rounds} rounds "
                 f"| max local update {limit:.3f}s before outer math and I/O"
             )
     dist.destroy_process_group()
