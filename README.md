@@ -62,7 +62,7 @@ The [dataset terms](DATASET.md) include a noncommercial restriction.
 
 ```bash
 hf auth login
-hf upload RockTheBoat/po_ptokach-2b-tools data/2b-tools . --repo-type dataset
+hf upload RockTheBoat/po_ptokach_2b data/2b-tools . --repo-type dataset
 ```
 
 ## Eight-GPU machine
@@ -91,7 +91,7 @@ assert all(t is not None and torch.isfinite(t).all() for t in (out, q.grad, k.gr
 print("Packed BF16 FA2 forward and backward passed")
 PY
 export NCCL_P2P_LEVEL=SYS
-hf download RockTheBoat/po_ptokach-2b-tools --repo-type dataset --local-dir data/2b-tools
+hf download RockTheBoat/po_ptokach_2b --repo-type dataset --local-dir data/2b-tools
 nvidia-smi topo -m
 OMP_NUM_THREADS=1 python -m unittest -v test_fast
 torchrun --standalone --nproc-per-node=8 probe.py
