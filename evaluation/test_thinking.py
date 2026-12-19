@@ -2,9 +2,11 @@ import hashlib
 import io
 import json
 import unittest
+from tempfile import TemporaryDirectory
+from pathlib import Path
 from unittest.mock import patch
 
-from evaluation.thinking import generate, gpqa_rows
+from evaluation.thinking import generate, gpqa_rows, gpqa_choice, rescore_gpqa
 
 
 class ThinkingTest(unittest.TestCase):
@@ -25,6 +27,55 @@ class ThinkingTest(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 gpqa_rows()
+
+    def test_gpqa_choice(self):
+        prompt = "Q\n\nA. first\nB. second\nC. third\nD. fourth\n\nSelect one."
+        for answer in [
+            "A",
+            "A. first",
+            "Correct answer: A",
+            "**Answer: A**",
+            "Answer: **A**",
+            "**Answer:** A",
+            "The correct answer is A.",
+            "<answer>A</answer>",
+            r"\boxed{A}",
+            "A.",
+        ]:
+            self.assertEqual(gpqa_choice(answer, prompt), "A")
+            if answer != "A. first":
+                self.assertEqual(gpqa_choice("Explanation\n\n" + answer, prompt), "A")
+        for answer in [
+            "",
+            "A or B",
+            "A. first\nB. second",
+            "B. wrong",
+            "a sentence ending in A",
+            "Answer: C or D",
+        ]:
+            self.assertIsNone(gpqa_choice(answer, prompt))
+
+    def test_rescore(self):
+        with (
+            TemporaryDirectory() as d,
+            patch(
+                "evaluation.thinking.gpqa_rows",
+                return_value=([dict(prompt="Q", gold="B")], "hash"),
+            ),
+        ):
+            run = Path(d)
+            (run / "settings.json").write_text(
+                json.dumps(dict(task="gpqa", dataset_sha256="hash"))
+            )
+            record = dict(index=0, prompt="Q", response="Answer: B")
+            (run / "answers.jsonl").write_text(json.dumps(record))
+            report = rescore_gpqa(run)
+            self.assertEqual(report["accuracy"], 1)
+            self.assertEqual(report["strict_accuracy"], 0)
+            record["prompt"] = "changed"
+            (run / "answers.jsonl").write_text(json.dumps(record))
+            with self.assertRaises(ValueError):
+                rescore_gpqa(run)
 
     def completion(self, text, finish="stop"):
         response = {

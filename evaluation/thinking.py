@@ -43,6 +43,71 @@ def gpqa_rows():
     return rows, hashlib.sha256(raw).hexdigest()
 
 
+def gpqa_choice(response, prompt):
+    """Match only an explicit final line or a single copied option."""
+    text = response.strip()
+    if not text:
+        return None
+    last = text.splitlines()[-1].strip().replace("**", "")
+    for pattern in (
+        r"(?:the )?(?:correct |final )?answer(?: is|:)\s*([A-D])[.)]?",
+        r"<answer>\s*([A-D])\s*</answer>",
+        r"\\boxed\{([A-D])\}",
+        r"([A-D])[.)]?",
+    ):
+        match = re.fullmatch(pattern, last, re.I)
+        if match:
+            return match[1].upper()
+    if (
+        re.fullmatch(r"[A-D]\. .+", text)
+        and text in prompt.rsplit("\n\n", 2)[-2].splitlines()
+    ):
+        return text[0]
+    return None
+
+
+def grade_gpqa(result, row):
+    answer = result["response"]
+    strict = re.fullmatch(r"([A-D])[.)]?", answer, re.I)
+    choice = gpqa_choice(answer, row["prompt"])
+    return dict(
+        choice=choice,
+        correct=choice == row["gold"],
+        invalid=choice is None,
+        strict_correct=bool(strict and strict[1].upper() == row["gold"]),
+    )
+
+
+def gpqa_scores(results):
+    n = len(results)
+    hits = sum(r["correct"] for r in results)
+    return dict(
+        correct=hits,
+        accuracy=hits / n,
+        strict_accuracy=sum(r["strict_correct"] for r in results) / n,
+        invalid=sum(r["invalid"] for r in results),
+    )
+
+
+def rescore_gpqa(run):
+    settings = json.loads((run / "settings.json").read_text())
+    rows, digest = gpqa_rows()
+    if settings["task"] != "gpqa" or settings["dataset_sha256"] != digest:
+        raise ValueError("GPQA dataset mismatch")
+    saved = [
+        json.loads(line) for line in (run / "answers.jsonl").read_text().splitlines()
+    ]
+    saved.sort(key=lambda r: r["index"])
+    grades = []
+    for i, (r, row) in enumerate(zip(saved, rows, strict=True)):
+        if r["index"] != i or r["prompt"] != row["prompt"]:
+            raise ValueError(f"Unexpected index or prompt at {i}")
+        grades.append(grade_gpqa(r, row))
+    report = dict(total=len(rows), **gpqa_scores(grades))
+    (run / "scores-rescored.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
 SAMPLING = dict(temperature=0.7, top_k=40, top_p=0.95, repetition_penalty=1.05)
 
 
@@ -165,11 +230,7 @@ def main():
                 i = futures[future]
                 result = dict(index=i, prompt=rows[i]["prompt"], **future.result())
                 if a.task == "gpqa":
-                    match = re.fullmatch(r"([A-D])[.)]?", result["response"], re.I)
-                    result["correct"] = bool(
-                        match and match[1].upper() == rows[i]["gold"]
-                    )
-                    result["invalid"] = not match
+                    result.update(grade_gpqa(result, rows[i]))
                 results.append(result)
                 print(json.dumps(result, ensure_ascii=False), file=log, flush=True)
         finally:
@@ -186,10 +247,7 @@ def main():
     if a.task == "ifeval":
         stats.update(score_ifeval(source, results, out))
     else:
-        stats.update(
-            accuracy=sum(r["correct"] for r in results) / n,
-            invalid=sum(r["invalid"] for r in results),
-        )
+        stats.update(gpqa_scores(results))
     report = json.dumps(stats, indent=2)
     print(report)
     (out / "scores.json").write_text(report + "\n")

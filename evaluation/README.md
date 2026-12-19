@@ -38,7 +38,15 @@ The runner records its URL and SHA-256 in settings.json. Keep answers.jsonl
 private because it contains benchmark questions. Wróbel reports 30.30% zero-shot.
 Their exact prompt and scoring procedure are unspecified. Our zero-shot run
 shuffles choices with seed 42 and expects a single final letter A–D with
-optional trailing period or closing parenthesis. Invalid answers count as errors.
+optional trailing period or closing parenthesis. This gives `strict_accuracy`.
+The expanded `accuracy` also accepts explicit final lines with answer labels,
+XML tags, boxed letters, bold formatting or a single copied option.
+Missing and invalid answers count as errors in both metrics.
+
+From the trainer checkout, run
+`../eval/.judge/bin/python -m evaluation.rescore ../eval/results/gpqa-thinking-YYYYMMDD-HHMMSS`.
+This re-downloads the CSV, checks its hash and every saved prompt, and writes
+`scores-rescored.json` alongside the original results. No inference is needed.
 
 ## Optional base-model retention checks
 
