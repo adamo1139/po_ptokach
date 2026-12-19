@@ -14,6 +14,9 @@ replicas=1
 if [[ ${1:-} == serve8 ]]; then
     export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     replicas=8
+elif [[ ${1:-} == anti-fit || ${1:-} == anti-smoke ]]; then
+    export CUDA_VISIBLE_DEVICES=${ANTI_GPUS:-0,1,2,3,4,5,6,7}
+    export NCCL_P2P_LEVEL=${NCCL_P2P_LEVEL:-SYS}
 else
     export CUDA_VISIBLE_DEVICES=${GPU:-0}
 fi
@@ -48,6 +51,9 @@ if [[ ${ANTIDOOM:-0} == 1 ]]; then
 fi
 printf 'GPU %s | %s @ %s\n' "$CUDA_VISIBLE_DEVICES" "$model" "$revision"
 case "${1:-}" in
+    anti-smoke)
+        exec "$train_python" -u "$here/../anti/fit.py" "$model" "$revision" "$anti_out" --smoke
+        ;;
     anti-probe|anti-fit)
         [[ -d antidoom/.git ]] || git clone --depth 1 https://github.com/Liquid4All/antidoom.git
         git -C antidoom rev-parse HEAD | tee anti-revision
@@ -153,5 +159,5 @@ PY
         printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$work/results/command.txt"
         python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$work/results/runner.log"
         ;;
-    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve8|serve|anti-probe|anti-fit|ifeval|gpqa|codesota|pl|en}" >&2; exit 2 ;;
+    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve8|serve|anti-smoke|anti-probe|anti-fit|ifeval|gpqa|codesota|pl|en}" >&2; exit 2 ;;
 esac

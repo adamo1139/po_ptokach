@@ -5,6 +5,14 @@ It imports the upstream repetition detector and token boundary selector and
 implements the [FTPO loss](https://github.com/Liquid4All/antidoom/blob/main/src/antidoom/reference_ftpo_trainer.py)
 in a custom training loop. A long generation alone never creates a training pair.
 
+## Optional GPU check
+
+After GPQA, with vLLM stopped, run `bash evaluation/rigga.sh anti-smoke`
+in the trainer checkout. This performs two optimizer steps on synthetic
+inputs up to 6,000 tokens long, checks for a nonzero synchronized adapter
+update and discards all weights. Restart `bash evaluation/rigga.sh serve8`
+before collecting real data. Skip this check if the original server is busy.
+
 ## After GPQA
 
 Keep the original eight-replica server running. In the client terminal
@@ -45,8 +53,17 @@ No generation or pair files are saved. Interrupting loses the collection.
 
 **When prompted**, stop the original vLLM server with Ctrl+C in its own
 terminal. Press Enter in the client terminal. Training uses the existing
-training venv on GPU 0 (override via `GPU`). The output directory must be
-new. Allow roughly 3.5 GB for the BF16 merge plus dataset and package caches.
+training venv, one PyTorch DDP process per GPU. The default is GPUs 0–7
+with `NCCL_P2P_LEVEL=SYS`. Run `ANTI_GPUS=0,1,2,3 bash evaluation/rigga.sh anti-fit`
+to use four GPUs or `ANTI_GPUS=0` for one. The training device list is set
+when the collector starts. The output directory must be new. Allow about
+4 GB for the BF16 merge and FP32 adapter plus dataset and package caches.
+
+Every update covers 16 prefixes globally. On eight GPUs each rank accumulates
+two single-example gradients before synchronizing. A long example is paired
+with a short one to balance work across ranks. All ranks use the same
+global chosen-win metric to decide when to stop. Prefix IDs are shared via
+anonymous CPU memory. Only rank zero writes the final checkpoint.
 
 ## Adaptation details
 
@@ -62,6 +79,7 @@ The tied head and convolution weights stay frozen. AdamW warms up to
 1.5e-5 over 10% of one epoch. Training stops early if the 20-step mean
 fraction of alternatives beating the rejected token reaches 0.4.
 The merged model goes to `$ROOT/eval/loopy-pica-antidoom`.
+The `adapter/` subdirectory holds the unmerged LoRA tensors and configuration.
 The original Hub checkpoint stays unchanged.
 
 ## Compare
