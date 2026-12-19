@@ -149,6 +149,30 @@ def verify_packing(model):
     model.train()
 
 
+def initial_checkpoint(meta, whole):
+    # The first 500M picker used the merge's byte-identical tokenizer and template.
+    # This compatibility exception only applies to the dataset provenance.
+    if whole:
+        checkpoint = (CONTINUE_MODEL, CONTINUE_REVISION)
+        allowed = {
+            checkpoint,
+            (
+                "RockTheBoat/loopy-pica-1.7B-SFT",
+                "f9fc1bb7dddc84a2b929465311a4f86a64b5b002",
+            ),
+        }
+    else:
+        checkpoint = (MODEL, meta["model_revision"])
+        allowed = {checkpoint}
+    source = (meta["model"], meta["model_revision"])
+    if source not in allowed or source != (
+        meta["tokenizer"],
+        meta["tokenizer_revision"],
+    ):
+        raise ValueError("Unexpected dataset model or tokenizer revision")
+    return checkpoint
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("data/2b-tools"))
@@ -214,23 +238,17 @@ def main():
         raise ValueError("Requires eight GPUs")
     data = Packed(args.data)
     meta = data.meta
-    model_id = CONTINUE_MODEL if data.whole else MODEL
+    model_id, model_revision = initial_checkpoint(meta, data.whole)
     segments = CONTINUE_SEGMENTS if data.whole else SEGMENTS
     exports = CONTINUE_EXPORTS if data.whole else EXPORTS
     if args.out is None:
         args.out = Path("runs/continue-500m" if data.whole else "runs/base-2b")
-    if data.whole and meta["model_revision"] != CONTINUE_REVISION:
-        raise ValueError("Unexpected Loopy Pica SFT revision")
     if meta.get("tool_format") != TOOL_FORMAT:
         raise ValueError(
             "Missing LFM3 tool schemas. Rebuild with the current prepare.py."
         )
-    if (
-        meta.get("conversation_filter") != FILTER
-        or meta["model"] != model_id
-        or meta["tokenizer"] != model_id
-        or meta["model_revision"] != meta["tokenizer_revision"]
-        or meta["tokens"] != sum(n for n, _, _ in segments)
+    if meta.get("conversation_filter") != FILTER or meta["tokens"] != sum(
+        n for n, _, _ in segments
     ):
         raise ValueError(
             "Dataset size or tokenizer does not match the selected training schedule"
@@ -266,12 +284,16 @@ def main():
         outer_lr=args.outer_lr,
         momentum=args.momentum,
     )
+    if data.whole:
+        settings.update(initial_model=model_id, initial_revision=model_revision)
+        if rank == 0:
+            print(f"Continuation checkpoint: {model_id} @ {model_revision}", flush=True)
     if args.muon_lr != args.lr:
         settings["muon_base_lr"] = args.muon_lr
     torch.manual_seed(42 + rank)
     model = AutoModelForCausalLM.from_pretrained(
         args.resume / "model" if legacy else model_id,
-        revision=None if legacy else meta["model_revision"],
+        revision=None if legacy else model_revision,
         dtype=torch.bfloat16,
         attn_implementation="flash_attention_2",
     ).cuda()
@@ -324,7 +346,7 @@ def main():
         stages=tuple((n, steps // SYNC, w) for n, steps, w in segments),
     )
     tokenizer = (
-        AutoTokenizer.from_pretrained(model_id, revision=meta["model_revision"])
+        AutoTokenizer.from_pretrained(model_id, revision=model_revision)
         if rank == 0 and not args.benchmark
         else None
     )

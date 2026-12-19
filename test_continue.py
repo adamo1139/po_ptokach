@@ -15,6 +15,33 @@ from packed import CONTINUE_SEGMENTS, CONTINUE_EXPORTS, WORKERS, SYNC, schedule
 
 
 class ContinuationTest(unittest.TestCase):
+    def test_initial_checkpoint(self):
+        from train import initial_checkpoint
+
+        final = (
+            "RockTheBoat/loopy-pica-1.7B-2000M",
+            "4998d2378d4f4cc51dd75d09223521fca7a94546",
+        )
+        self.assertEqual((fresh.CONTINUE_MODEL, fresh.CONTINUE_REVISION), final)
+        for name, revision in [
+            final,
+            (
+                "RockTheBoat/loopy-pica-1.7B-SFT",
+                "f9fc1bb7dddc84a2b929465311a4f86a64b5b002",
+            ),
+        ]:
+            meta = dict(
+                model=name,
+                tokenizer=name,
+                model_revision=revision,
+                tokenizer_revision=revision,
+            )
+            self.assertEqual(initial_checkpoint(meta, True), final)
+            with self.assertRaises(ValueError):
+                initial_checkpoint(dict(meta, tokenizer_revision="unknown"), True)
+            with self.assertRaises(ValueError):
+                initial_checkpoint(meta, False)
+
     def test_schedule(self):
         limits = fresh.windows()
         self.assertEqual(len(limits), 15272)

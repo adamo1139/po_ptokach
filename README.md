@@ -53,9 +53,12 @@ export NCCL_P2P_LEVEL=SYS OMP_NUM_THREADS=1 TORCHINDUCTOR_COMPILE_THREADS=2
 torchrun --standalone --nproc-per-node=8 train.py --data data/500m-fresh-32k --benchmark 16
 ```
 
-For the full run omit `--benchmark 16`. The manifest selects the merged
-RockTheBoat/loopy-pica-1.7B-SFT checkpoint at revision
-`f9fc1bb7dddc84a2b929465311a4f86a64b5b002`. Start with fresh optimizers.
+For the full run omit `--benchmark 16`. Continued SFT starts from the final
+`RockTheBoat/loopy-pica-1.7B-2000M` checkpoint at revision
+`4998d2378d4f4cc51dd75d09223521fca7a94546` with fresh optimizers.
+Earlier 500M manifests naming the SFT merge remain usable because the
+tokenizer files and chat template are identical. The trainer records the
+actual initial checkpoint separately from the dataset provenance.
 The original schedule is scaled to 576 steps with a 64-step warmup and the
 same average batch. Reasoning weight is 1 through 350M targets then 0.05.
 User weight is 0.2. Exports go to `runs/continue-500m` at 400M, 450M and 500M.
