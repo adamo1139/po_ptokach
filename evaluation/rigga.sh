@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Run in a subshell on rigga. Leave the training venv untouched.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=${ROOT:-/media/nvme_2tb/maked/zakrecona_sroka}
+work=$root/eval
+export HF_HOME=${HF_HOME:-/media/nvme_2tb/maked/hf_home}
+export UV_CACHE_DIR=$root/.cache/uv UV_PYTHON_INSTALL_DIR=$root/.cache/python
+export XDG_CACHE_HOME=$root/.cache TMPDIR=$root/tmp VLLM_CACHE_ROOT=$root/.cache/vllm
+export CUDA_CACHE_PATH=$root/.cache/cuda TRITON_CACHE_DIR=$root/.cache/triton
+export TORCHINDUCTOR_CACHE_DIR=$root/.cache/inductor
+export OMP_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false
+export CUDA_VISIBLE_DEVICES=${GPU:-0}
+unset VIRTUAL_ENV
+model=RockTheBoat/loopy-pica-1.7B-SFT
+train_python=$here/../.venv-train/bin/python
+suite=$work/benchmarks-fabryka-ai
+mkdir -p "$TMPDIR" "$work" "$work/results"
+cd "$work"
+if [[ ! -x "$train_python" ]]; then
+    echo "Missing trainer/.venv-train. Run from the trainer checkout on rigga." >&2
+    exit 1
+fi
+if [[ ! -s model-revision ]]; then
+    "$train_python" - "$model" <<'PY'
+from huggingface_hub import HfApi
+from pathlib import Path
+import sys
+info=HfApi().model_info(sys.argv[1],files_metadata=True)
+weights=next(f for f in info.siblings if f.rfilename=="model.safetensors")
+if not weights.lfs or weights.lfs.sha256!="9f5bc26794a89c772cc2b774aae17134bd09c75e09cedf8317343387044cebac":
+    raise ValueError("Hub weights differ from the verified three-way merge")
+Path("model-revision").write_text(info.sha+"\n")
+PY
+fi
+revision=$(cat model-revision)
+printf 'GPU %s | %s @ %s\n' "$CUDA_VISIBLE_DEVICES" "$model" "$revision"
+case "${1:-}" in
+    serve)
+        if [[ ! -x .serve/bin/vllm ]]; then
+            [[ -x .serve/bin/python ]] || uv venv --python 3.12 .serve
+            source .serve/bin/activate
+            uv pip install --only-binary=:all: 'vllm==0.34.0'
+        fi
+        source .serve/bin/activate
+        exec vllm serve "$model" --revision "$revision" --tokenizer-revision "$revision" \
+          --host 127.0.0.1 --port "${PORT:-8000}" --dtype bfloat16 \
+          --max-model-len 16384 --gpu-memory-utilization 0.80 --enforce-eager \
+          --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder
+        ;;
+    pl|en)
+        # Independent check, not a result produced by the CodeSOTA runner.
+        if [[ "$1" == en ]]; then
+            uv pip install --python "$train_python" --only-binary=:all: --target "$work/pairs-deps" --no-deps "pyarrow==20.0.0"
+            export PYTHONPATH=$work/pairs-deps
+        fi
+        exec "$train_python" "$here/pairs.py" "$1" --model "$model" --revision "$revision" \
+            --out "$work/results/independent-$1.json"
+        ;;
+    codesota)
+        [[ -d "$suite/.git" ]] || git clone --depth 1 https://github.com/slayerlabs/benchmarks-fabryka-ai.git "$suite"
+        cd "$suite/benchmarks"
+        git rev-parse HEAD | tee "$work/results/codesota-revision"
+        uv sync --extra eval --python 3.12
+        source .venv/bin/activate
+        # Older CodeSOTA locks predate native Lfm3ForCausalLM.
+        if ! python -c 'from transformers import Lfm3ForCausalLM'; then
+            uv pip install --only-binary=:all: 'transformers==5.24.1'
+        fi
+        python - <<'PY'
+import torch
+from transformers import Lfm3ForCausalLM
+if not torch.cuda.is_available():
+    raise SystemExit("CodeSOTA needs a CUDA torch build. Inspect the active evaluation environment.")
+print(torch.__version__, torch.cuda.get_device_name(0))
+PY
+        uv pip freeze > "$work/results/environment.txt"
+        python -m codesota.runner --list | tee "$work/results/catalog.txt"
+        python -m codesota.runner --help | tee "$work/results/runner-help.txt"
+        helpfile=$work/results/runner-help.txt
+        tasks=multiblimp-pl,social-iqa,arc-challenge,piqa,arc-easy,medmcqa,mathqa,hellaswag,pubmedqa,wikitext-2
+        options=(--model "$model" --revision "$revision" --out "$work/results/codesota")
+        if grep -q -- '--batch-size' "$helpfile"; then
+            options+=(--batch-size 16)
+        else
+            echo "Runner has no --batch-size override. Check the recorded batch size before comparing to Wróbel." >&2
+        fi
+        if grep -q -- '--dtype' "$helpfile"; then
+            options+=(--dtype float32)
+        fi
+        if grep -q -- '--device ' "$helpfile"; then
+            options+=(--device cuda)
+        fi
+        printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$work/results/command.txt"
+        python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$work/results/runner.log"
+        ;;
+    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve|codesota|pl|en}" >&2; exit 2 ;;
+esac
