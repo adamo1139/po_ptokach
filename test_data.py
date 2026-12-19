@@ -8,7 +8,7 @@ import numpy as np
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from prepare import FILTER, marked_messages, encode, sample_shard, shuffled, pack
+from prepare import FILTER, marked_messages, encode, collect, shuffled, pack
 from probe import budget
 
 
@@ -55,21 +55,46 @@ class DataTest(unittest.TestCase):
 
     def test_shuffle_and_pack(self):
         with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / "shard"
-            rows = [
-                self.row,
-                {"conversations": [{"role": "assistant", "content": "reply"}]},
-            ]
-            sample_shard(io.BytesIO(json.dumps(rows).encode()), path, 42, 1)
-            first = list(shuffled([path], 42))
-            self.assertEqual(first, [self.row])
-            self.assertEqual(first, list(shuffled([path], 42)))
-            n = sum(len(encode(self.tok, r)[0]) for r in first) - 1
-            stats = pack(first, self.tok, Path(d), n)
+            payload = json.dumps(
+                {"conversations": [{"role": "assistant", "content": "reply"}]}
+            )
+            calls = []
+
+            def opener(name):
+                calls.append(name)
+                return io.BytesIO(
+                    ("[" + payload + "," + json.dumps(self.row) + "]").encode()
+                )
+
+            n = len(encode(self.tok, self.row)[0]) - 1
+            args = (["a", "b", "c"], opener, self.tok, Path(d), n, 42)
+            index, used = collect(*args)
+            self.assertEqual(calls, ["b"])
+            self.assertEqual(used, calls)
+            self.assertEqual(collect(*args), (index, used))
+            self.assertEqual(calls, ["b"])
+            stats = pack(shuffled(index, n), Path(d), n)
             self.assertEqual(stats["reasoning_tokens"], 2)
             self.assertEqual(stats["conversation_filter"], FILTER)
             self.assertEqual(np.fromfile(Path(d) / "tokens.bin", "<u4").size, n)
             self.assertEqual((Path(d) / "reasoning.bin").stat().st_size, n)
+
+    def test_stop_inside_shard(self):
+        class Counted(io.BytesIO):
+            def close(self):
+                self.read_bytes = self.tell()
+                super().close()
+
+        payload = json.dumps([self.row] * 2000).encode()
+        stream = Counted(payload)
+        n = len(encode(self.tok, self.row)[0])
+        with tempfile.TemporaryDirectory() as d:
+            index, _ = collect(["only"], lambda _: stream, self.tok, Path(d), n + 1, 42)
+            self.assertLess(stream.read_bytes, len(payload))
+            self.assertEqual(len(index), 2)
+            result = list(shuffled(index, n + 1))
+            self.assertEqual(sum(len(x) for x, _ in result), n + 1)
+            self.assertTrue(all(m.any() for _, m in result))
 
     def test_budget(self):
         rounds, limit = budget(2)
@@ -99,7 +124,9 @@ class DataTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             stats = pack(
-                [self.row] * 2, self.tok, root, len(encode(self.tok, self.row)[0]) * 2
+                [encode(self.tok, self.row)] * 2,
+                root,
+                len(encode(self.tok, self.row)[0]) * 2,
             )
             (root / "manifest.json").write_text(json.dumps(dict(stats, eos=42)))
             data = Packed(root)

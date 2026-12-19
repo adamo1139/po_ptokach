@@ -16,9 +16,10 @@ Each source conversation has at least one assistant reply. Every assistant
 reply contains nonempty reasoning, either in `reasoning_content` or in a
 leading `<think>...</think>` block. Mixed conversations are excluded.
 
-Randomly subsampled across the raw JSON shards, shuffled by conversation, rendered
-with the recorded tokenizer's chat template preserving earlier reasoning, and
-concatenated. The final conversation can be cut at the token budget.
+Raw JSON shards were visited in a seeded random order until the token budget
+was reached. The shard list is in the manifest. Topic frequencies may reflect
+the selected shards. The recorded chat template preserves earlier reasoning.
+Selected conversations were shuffled and trimmed to the exact token budget.
 Source turn loss masks are ignored.
 
 Read tokens.bin as little-endian uint32 and reasoning.bin as uint8, one entry

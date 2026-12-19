@@ -1,4 +1,4 @@
-"""Stream the raw Step shards, then permute a uniform subset on disk."""
+"""Stream randomly ordered Step shards until the target token count is reached."""
 
 import argparse
 import hashlib
@@ -47,6 +47,10 @@ def encode(tokenizer, row):
     messages = marked_messages(row)
     if messages is None:
         raise ValueError("Missing reasoning on an assistant turn")
+    return encode_messages(tokenizer, messages)
+
+
+def encode_messages(tokenizer, messages):
     rendered = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=False, preserve_thinking=True
     )
@@ -79,47 +83,115 @@ def encode(tokenizer, row):
     return ids, mask
 
 
-def sample_shard(stream, dest, seed, fraction, progress=None):
-    position = 0
-    rng = random.Random(seed)
-    tmp = dest.with_suffix(".partial")
-    with tmp.open("wb") as out:
-        for row in ijson.items(stream, "item", use_float=True):
-            if progress is not None:
-                current = stream.tell()
-                progress.update(current - position)
-                position = current
-            if rng.random() < fraction and marked_messages(row) is not None:
-                raw = zlib.compress(json.dumps(row, ensure_ascii=False).encode(), 1)
-                out.write(struct.pack("<I", len(raw)))
-                out.write(raw)
-    if progress is not None:
-        progress.update(stream.tell() - position)
-    tmp.replace(dest)
-
-
-def shuffled(paths, seed):
+def collect(shards, open_shard, tokenizer, pool, budget, seed, fraction=1.0):
+    """Cache encoded examples by shard, stopping as soon as the budget is met."""
+    names = sorted(shards)
+    random.Random(seed).shuffle(names)
     index = []
-    for path in paths:
-        with path.open("rb") as f:
-            while header := f.read(4):
-                (size,) = struct.unpack("<I", header)
-                index.append((path, f.tell(), size))
-                f.seek(size, 1)
-    random.Random(seed).shuffle(index)
-    for path, pos, size in index:
+    used = []
+    count = 0
+    bytes_read = 0
+    with tqdm(
+        total=budget,
+        desc="Pobieranie i tokenizacja",
+        unit="tok",
+        unit_scale=True,
+        dynamic_ncols=True,
+        disable=None,
+    ) as bar:
+        for i, name in enumerate(names):
+            path = pool / f"{i}.dat"
+            used.append(name)
+            bar.set_postfix_str(f"plik {i + 1}/{len(names)}")
+            if path.exists():
+                with path.open("rb") as f:
+                    while header := f.read(8):
+                        n, size = struct.unpack("<II", header)
+                        index.append((path, f.tell(), size, n))
+                        f.seek(size, 1)
+                        bar.update(min(n, budget - count))
+                        count += n
+            else:
+                rng = random.Random(f"{seed}/{name}")
+                tmp = path.with_suffix(".partial")
+                with open_shard(name) as stream, tmp.open("wb") as out:
+                    last = 0
+                    for row in ijson.items(stream, "item", use_float=True):
+                        if stream.tell() - last >= 4 << 20:
+                            last = stream.tell()
+                            bar.set_postfix_str(
+                                f"plik {i + 1}/{len(names)}, JSON {(bytes_read + last) / 1e9:.2f} GB"
+                            )
+                        if rng.random() >= fraction:
+                            continue
+                        messages = marked_messages(row)
+                        if messages is None:
+                            continue
+                        x, m = encode_messages(tokenizer, messages)
+                        n = len(x)
+                        raw = zlib.compress(x.tobytes() + m.tobytes(), 1)
+                        out.write(struct.pack("<II", n, len(raw)))
+                        index.append((path, out.tell(), len(raw), n))
+                        out.write(raw)
+                        bar.update(min(n, budget - count))
+                        count += n
+                        if count >= budget:
+                            break
+                    bytes_read += stream.tell()
+                    bar.set_postfix_str(
+                        f"plik {i + 1}/{len(names)}, JSON {bytes_read / 1e9:.2f} GB"
+                    )
+                tmp.replace(path)
+            if count >= budget:
+                random.Random(f"{seed}/dialogs").shuffle(index)
+                return index, used
+    raise ValueError(f"Only {count} eligible tokens available across all shards.")
+
+
+def shuffled(index, budget):
+    # Trim the overshoot from the shuffled tail. If that would leave a
+    # prompt-only fragment, trim a different dialog instead.
+    excess = sum(entry[3] for entry in index) - budget
+    cuts = {}
+    for i in reversed(range(len(index))):
+        if excess <= 0:
+            break
+        path, pos, size, n = index[i]
+        if excess >= n:
+            cuts[i] = 0
+            excess -= n
+            continue
         with path.open("rb") as f:
             f.seek(pos)
-            yield json.loads(zlib.decompress(f.read(size)))
+            raw = zlib.decompress(f.read(size))
+        mask = np.frombuffer(raw, "u1", offset=4 * n)
+        keep = max(n - excess, int(mask.argmax()) + 1)
+        cuts[i] = keep
+        excess -= n - keep
+    if excess:
+        raise ValueError(
+            "Token budget cannot retain reasoning. Choose a larger --tokens."
+        )
+    for i, (path, pos, size, n) in enumerate(index):
+        keep = cuts.get(i, n)
+        if not keep:
+            continue
+        with path.open("rb") as f:
+            f.seek(pos)
+            raw = zlib.decompress(f.read(size))
+        yield (
+            np.frombuffer(raw, "<u4", count=keep),
+            np.frombuffer(raw, "u1", offset=4 * n, count=keep),
+        )
 
 
-def pack(rows, tokenizer, dest, budget):
+def pack(rows, dest, budget):
     count = dialogs = reasoning = 0
     offsets = []
     with (
         tqdm(
             total=budget,
-            desc="Tokenizacja",
+            desc="Zapis po tasowaniu",
             unit="tok",
             unit_scale=True,
             dynamic_ncols=True,
@@ -128,14 +200,12 @@ def pack(rows, tokenizer, dest, budget):
         (dest / "tokens.bin").open("wb") as ids,
         (dest / "reasoning.bin").open("wb") as mask,
     ):
-        for row in rows:
-            x, m = encode(tokenizer, row)
+        for x, m in rows:
             if not len(x):
                 raise ValueError("Empty tokenized conversation")
             n = min(len(x), budget - count)
-            # Do not let the last cut add an entirely prompt-only example.
             if not m[:n].any():
-                continue
+                raise ValueError("Final cut would remove all reasoning")
             offsets.append(count)
             ids.write(x[:n].tobytes())
             mask.write(m[:n].tobytes())
@@ -153,7 +223,7 @@ def pack(rows, tokenizer, dest, budget):
                     dialogs_with_reasoning=dialogs,
                     conversation_filter=FILTER,
                 )
-    raise ValueError(f"Only {count} tokens available. Increase --fraction.")
+    raise ValueError(f"Only {count} tokens available.")
 
 
 def main():
@@ -162,7 +232,7 @@ def main():
 
     p = argparse.ArgumentParser()
     p.add_argument("--tokens", type=int, default=10**9)
-    p.add_argument("--fraction", type=float, default=0.125)
+    p.add_argument("--fraction", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", type=Path, default=Path("data"))
     p.add_argument("--revision", default="main")
@@ -170,6 +240,8 @@ def main():
     a = p.parse_args()
     if not 0 < a.fraction <= 1 or a.tokens <= 0:
         p.error("Invalid fraction or token budget")
+    if a.out.exists():
+        p.error(f"{a.out} already exists. Choose a fresh --out.")
     print("Ładuję tokenizer i listę plików z Hugging Face…", flush=True)
     api = HfApi()
     model_sha = api.model_info(MODEL, revision=a.revision).sha
@@ -185,7 +257,7 @@ def main():
             ]
         },
     )
-    info = api.dataset_info(SOURCE, revision=a.source_revision, files_metadata=True)
+    info = api.dataset_info(SOURCE, revision=a.source_revision)
     shards = sorted(
         s.rfilename
         for s in info.siblings
@@ -193,39 +265,27 @@ def main():
     )
     if not shards:
         raise ValueError("Missing raw JSON shards")
-    pool = Path("pool") / FILTER / f"{info.sha}-{a.seed}-{a.fraction}"
+    pool = (
+        Path("pool")
+        / FILTER
+        / "encoded-v1"
+        / f"{info.sha}-{model_sha}-{a.seed}-{a.fraction}-{a.tokens}"
+    )
     pool.mkdir(parents=True, exist_ok=True)
     fs = HfFileSystem()
-    paths = [pool / f"{i}.dat" for i in range(len(shards))]
-    sizes = {s.rfilename: s.size for s in info.siblings}
-    total = (
-        sum(sizes[name] or 0 for name in shards)
-        if all(sizes[name] for name in shards)
-        else None
-    )
-    initial = sum(
-        sizes[name] or 0 for name, path in zip(shards, paths) if path.exists()
-    )
-    with tqdm(
-        total=total,
-        initial=initial,
-        desc="Pobieranie i filtracja",
-        unit="B",
-        unit_scale=True,
-        dynamic_ncols=True,
-    ) as progress:
-        for i, (name, path) in enumerate(zip(shards, paths), 1):
-            if path.exists():
-                continue
-            progress.set_postfix_str(f"plik {i}/{len(shards)}")
-            with fs.open(
-                f"datasets/{SOURCE}@{info.sha}/{name}", "rb", block_size=16 << 20
-            ) as stream:
-                sample_shard(stream, path, f"{a.seed}/{name}", a.fraction, progress)
+
+    def open_shard(name):
+        return fs.open(
+            f"datasets/{SOURCE}@{info.sha}/{name}", "rb", block_size=16 << 20
+        )
+
+    index, used = collect(shards, open_shard, tok, pool, a.tokens, a.seed, a.fraction)
     a.out.mkdir(parents=True, exist_ok=False)
-    stats = pack(shuffled(paths, a.seed), tok, a.out, a.tokens)
+    stats = pack(shuffled(index, a.tokens), a.out, a.tokens)
     stats.update(
         source=SOURCE,
+        sampled_shards=used,
+        sampling="shuffled_shards_until_budget_v1",
         source_revision=info.sha,
         seed=a.seed,
         fraction=a.fraction,

@@ -24,11 +24,21 @@ OMP_NUM_THREADS=1 python -m unittest -v
 python prepare.py
 ```
 
-The first pass reads every raw JSON shard over the network. Budget for the full
-raw download even though it streams. Independently retain 1/8 of conversations
-on disk, then shuffle the retained rows and stop at exactly 1B target tokens.
-The compressed pool resumes by shard. If the pool is too small, increase
-`--fraction` and choose a fresh `--out`. The output is about 5 GB.
+The sampler shuffles the list of raw JSON shards with seed 42. It opens
+one at a time, filtering and tokenizing as it reads. It stops inside the
+current shard as soon as it has enough qualifying tokens, then shuffles the
+selected conversations locally and trims to exactly 1B targets. Network usage
+depends on the rejection rate and read-ahead. The progress bar shows JSON
+bytes consumed this run, excluding cached shards and transport overhead.
+
+This is cluster sampling. Topics concentrated in a few shards may be over-
+or underrepresented. Use `--fraction 0.5` to randomly consider half the rows
+in each shard for broader coverage at the cost of more network traffic.
+The manifest records the visited shards. The compressed token cache under
+`pool/` resumes by shard with the same seed, revisions, fraction and budget.
+The final files take about 5 GB. Allow another 5 GB plus headroom for the
+cache, which can be removed after verifying the output.
+
 Keep only conversations with at least one assistant turn and nonblank reasoning
 on **every** assistant turn. Accept `reasoning_content` or a leading, closed
 `<think>...</think>` block. A missing trace rejects the whole conversation.
