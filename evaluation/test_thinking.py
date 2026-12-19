@@ -16,6 +16,13 @@ from evaluation.thinking import (
 
 
 class ThinkingTest(unittest.TestCase):
+    def test_probe_budget(self):
+        from evaluation.thinking import gpqa_budget
+
+        self.assertEqual(gpqa_budget(None, True, 1), (21025, 20000))
+        self.assertEqual(gpqa_budget(None, False, 1), (65536, 64511))
+        self.assertEqual(gpqa_budget(24000, True, 1), (24000, 22975))
+
     def test_gpqa_probe(self):
         tok = Mock()
         tok.convert_tokens_to_ids.return_value = 124902

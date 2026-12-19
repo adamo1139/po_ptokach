@@ -114,8 +114,8 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 
 With the original eight-replica server running, use
 `bash evaluation/rigga.sh gpqa-probe` for fresh GPQA Diamond inference.
-The command uses GPQA's sampler, 198 workers, 65,536 generated tokens and
-64,511 thinking tokens by default. It runs the same detector as `anti-probe`
+The command uses GPQA's sampler and 198 workers. By default, 21,025 generated
+tokens cover 20,000 thinking tokens, one closing token and 1,024 answer tokens. It runs the same detector as `anti-probe`
 only on generated IDs before the first closing tag. It never trains.
 The directory `results/gpqa-probe-thinking-*/` contains standard GPQA
 outputs and numeric diagnostics. Reasoning text and token IDs are discarded.

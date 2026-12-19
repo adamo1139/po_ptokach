@@ -207,6 +207,13 @@ def score_ifeval(source, results, out):
     return scores
 
 
+def gpqa_budget(limit, probe, close_tokens):
+    reserve = 1024 + close_tokens
+    if limit is None:
+        limit = 20_000 + reserve if probe else 65_536
+    return limit, limit - reserve
+
+
 def main():
     from transformers import AutoTokenizer
 
@@ -221,8 +228,8 @@ def main():
     a = parser.parse_args()
     if a.anti_probe and a.task != "gpqa":
         parser.error("--anti-probe requires gpqa")
-    if a.limit is None:
-        a.limit = 65536 if a.task == "gpqa" else 24000
+    if a.limit is None and a.task == "ifeval":
+        a.limit = 24000
     a.thinking_token_budget = None
     url = f"http://127.0.0.1:{a.port}/v1"
     with urlopen(url + "/models", timeout=10) as response:
@@ -255,7 +262,9 @@ def main():
     if a.task == "gpqa":
         # The forced closing marker also consumes a generated token.
         close = tok.encode("</think>", add_special_tokens=False)
-        a.thinking_token_budget = a.limit - 1024 - len(close)
+        a.limit, a.thinking_token_budget = gpqa_budget(
+            a.limit, a.anti_probe, len(close)
+        )
         if a.thinking_token_budget < 1:
             parser.error(
                 "GPQA needs room for reasoning, </think> and 1024 answer tokens"
