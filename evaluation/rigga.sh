@@ -71,10 +71,21 @@ PY
             fi
             git -C google-research sparse-checkout set instruction_following_eval
             git -C google-research rev-parse HEAD | tee results/ifeval-revision
-            export PYTHONPATH=$work/google-research NLTK_DATA=$work/nltk_data
+            # NLTK rejects shared writable ancestors on the NVMe mount.
+            runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
+            [[ -d $runtime && -O $runtime && -w $runtime ]] || runtime=$HOME
+            export PYTHONPATH=$work/google-research NLTK_DATA="$runtime/loopy-pica-nltk"
+            mkdir -m 700 -p "$NLTK_DATA"
             uv pip install absl-py langdetect nltk immutabledict
-            python -m nltk.downloader -d "$NLTK_DATA" punkt_tab
-            python -c 'from instruction_following_eval import evaluation_lib'
+            python - <<'PYTHON'
+import os
+import nltk
+from instruction_following_eval import evaluation_lib
+
+if not nltk.download("punkt_tab", download_dir=os.environ["NLTK_DATA"], raise_on_error=True):
+    raise SystemExit("Failed to download punkt_tab")
+nltk.sent_tokenize("First sentence. Second sentence.")
+PYTHON
         else
             uv pip install datasets
         fi
