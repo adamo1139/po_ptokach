@@ -125,6 +125,19 @@ class SyncTest(unittest.TestCase):
 
 
 class ResumeTest(unittest.TestCase):
+    def test_clip_gradients(self):
+        from train import clip_gradients
+
+        model = torch.nn.Linear(1, 1)
+        model.weight.grad = torch.tensor([[3.0]])
+        model.bias.grad = torch.tensor([4.0])
+        self.assertEqual(clip_gradients(model).item(), 5)
+        torch.testing.assert_close(model.weight.grad, torch.tensor([[1.8]]))
+        torch.testing.assert_close(model.bias.grad, torch.tensor([2.4]))
+        model.bias.grad.fill_(float("inf"))
+        with self.assertRaises(RuntimeError):
+            clip_gradients(model)
+
     def test_lr_schedule(self):
         from train import learning_rate
         from packed import schedule

@@ -199,7 +199,10 @@ output directory. Benchmarks never save.
 Run `wandb login` on the training host or set `WANDB_API_KEY` in the environment.
 Rank zero logs one run to `loopy pica` under the default account or
 `WANDB_ENTITY`. Benchmarks get separate runs. Each local update records rank
-zero loss and gradient norm, LR, user and reasoning weights and aggregate token counts.
+zero loss and pre-clip gradient norm, LR, user and reasoning weights and aggregate token counts.
+Each worker clips the accumulated gradient L2 norm to 3.0 before the optimizer step.
+Live throughput (`train/estimated_tokens_s`) divides global batch tokens by rank
+zero's step time. Use `round/tokens_s` for measured throughput across workers.
 At each outer update, `round/loss` is the weighted loss summed across all
 workers divided by the round's total target count. Throughput includes outer
 synchronization and excludes checkpoint writes. The estimated `round/mfu_pct` uses

@@ -28,6 +28,13 @@ from prepare import FILTER, MODEL
 
 DEFAULT_LR = 4e-5
 WARMUP_STEPS = 64
+MAX_GRAD_NORM = 3.0
+
+
+def clip_gradients(model):
+    return torch.nn.utils.clip_grad_norm_(
+        model.parameters(), MAX_GRAD_NORM, error_if_nonfinite=True
+    )
 
 
 def learning_rate(step, target=DEFAULT_LR):
@@ -246,7 +253,12 @@ def main():
     params = sum(p.numel() for p in model.parameters())
     run = start_tracking(
         rank,
-        dict(settings, peak_tflops=args.peak_tflops, parameters=params),
+        dict(
+            settings,
+            max_grad_norm=MAX_GRAD_NORM,
+            peak_tflops=args.peak_tflops,
+            parameters=params,
+        ),
         args.resume,
         args.benchmark,
     )
@@ -269,6 +281,7 @@ def main():
         tokens_seen += count * WORKERS
         if step <= start:
             continue
+        step_begin = time.monotonic()
         consumed += count * WORKERS
         total = torch.zeros((), device="cuda")
         for offset, n in blocks:
@@ -277,26 +290,28 @@ def main():
             batch = data.block(offset, n, weight)
             local_attention += attention_flops(model.config, batch["position_ids"])
             total += backward(model, batch, count, args.chunk, loss_fn)
-        norm = torch.nn.utils.clip_grad_norm_(
-            model.parameters(), 1.0, error_if_nonfinite=True
-        )
+        norm = clip_gradients(model)
         lr = learning_rate(step, args.lr)
         inner.step(lr)
         round_loss.add_(total.double(), alpha=count)
         metrics = {}
-        if run is not None:
+        if rank == 0:
+            loss_value, pre_clip = total.item(), norm.item()
+            # No extra collective between outer updates. All workers have equal token counts.
+            throughput = count * WORKERS / (time.monotonic() - step_begin)
             metrics = {
-                "train/rank0_loss": total.item(),
-                "train/rank0_grad_norm": norm.item(),
+                "train/rank0_loss": loss_value,
+                "train/rank0_grad_norm": pre_clip,
+                "train/estimated_tokens_s": throughput,
                 "train/lr": lr,
                 "train/tokens": tokens_seen,
                 "train/batch_tokens": count * WORKERS,
                 "train/reasoning_weight": weight,
                 "train/user_weight": USER_WEIGHT,
             }
-        if rank == 0:
             print(
-                f"{step}/{steps} lr={lr:.6g} local_loss={total.item():.5f} grad_norm={norm.item():.4f}",
+                f"{step}/{steps} lr={lr:.6g} local_loss={loss_value:.5f} "
+                f"grad_norm_pre_clip={pre_clip:.4f} throughput {throughput:,.0f} tok/s (est.)",
                 flush=True,
             )
         if step % SYNC == 0 or step - start == trial:
