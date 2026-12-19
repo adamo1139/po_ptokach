@@ -26,7 +26,11 @@ from packed import (
 )
 from prepare import FILTER, MODEL
 
-DEFAULT_LR = 4e-5
+# LFM3 technical report, Table 9, first text SFT phase (AdamW).
+# SEGMENTS counts global tokens per segment, independent of outer sync frequency.
+TOTAL_STEPS = sum(steps for _, steps, _ in SEGMENTS)
+MEAN_BATCH_TOKENS = sum(tokens for tokens, _, _ in SEGMENTS) / TOTAL_STEPS
+DEFAULT_LR = 1.8e-5 * math.sqrt(MEAN_BATCH_TOKENS / 12_600_000)
 WARMUP_STEPS = 64
 MAX_GRAD_NORM = 3.0
 
@@ -136,6 +140,11 @@ def main():
         "--resume", type=Path, help="Legacy full-state checkpoint through step 768 only"
     )
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
+    parser.add_argument(
+        "--muon-lr",
+        type=float,
+        help="Override Muon base before RMS matching (defaults to --lr)",
+    )
     parser.add_argument("--outer-lr", type=float, default=0.7)
     parser.add_argument("--momentum", type=float, default=0.6)
     parser.add_argument(
@@ -173,6 +182,10 @@ def main():
         help="Dense BF16 peak per GPU (default RTX 3090 Ti)",
     )
     args = parser.parse_args()
+    if args.muon_lr is None:
+        args.muon_lr = args.lr
+    if not all(math.isfinite(x) and x > 0 for x in (args.lr, args.muon_lr)):
+        parser.error("Learning rates must be finite and positive")
     if min(args.chunk, args.muon_batch) < 1 or args.keep_layers < 0:
         parser.error("Invalid chunk, Muon batch or retained layer count")
     if not math.isfinite(args.peak_tflops) or args.peak_tflops <= 0:
@@ -224,6 +237,8 @@ def main():
         outer_lr=args.outer_lr,
         momentum=args.momentum,
     )
+    if args.muon_lr != args.lr:
+        settings["muon_base_lr"] = args.muon_lr
     torch.manual_seed(42 + rank)
     model = AutoModelForCausalLM.from_pretrained(
         args.resume / "model" if args.resume else MODEL,
@@ -249,12 +264,13 @@ def main():
         raise ValueError(
             "Legacy checkpoints after step 768 use incompatible packing boundaries"
         )
-    steps = sum(n for _, n, _ in SEGMENTS)
+    steps = TOTAL_STEPS
     params = sum(p.numel() for p in model.parameters())
     run = start_tracking(
         rank,
         dict(
             settings,
+            mean_global_batch_tokens=MEAN_BATCH_TOKENS,
             max_grad_norm=MAX_GRAD_NORM,
             peak_tflops=args.peak_tflops,
             parameters=params,
@@ -292,7 +308,8 @@ def main():
             total += backward(model, batch, count, args.chunk, loss_fn)
         norm = clip_gradients(model)
         lr = learning_rate(step, args.lr)
-        inner.step(lr)
+        muon_lr = learning_rate(step, args.muon_lr)
+        inner.step(muon_lr, adam_lr=lr)
         round_loss.add_(total.double(), alpha=count)
         metrics = {}
         if rank == 0:
@@ -304,6 +321,7 @@ def main():
                 "train/rank0_grad_norm": pre_clip,
                 "train/estimated_tokens_s": throughput,
                 "train/lr": lr,
+                "train/muon_base_lr": muon_lr,
                 "train/tokens": tokens_seen,
                 "train/batch_tokens": count * WORKERS,
                 "train/reasoning_weight": weight,

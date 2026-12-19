@@ -138,15 +138,32 @@ class ResumeTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             clip_gradients(model)
 
+    def test_independent_adam_rate(self):
+        from muloco import Local
+
+        a, b = tiny().bfloat16(), tiny().bfloat16()
+        left, right = Local(a), Local(b)
+        for p, q in zip(a.parameters(), b.parameters(), strict=True):
+            p.grad = torch.randn_like(p)
+            q.grad = p.grad.clone()
+        left.step(4e-5)
+        right.step(4e-5, adam_lr=5e-6)
+        torch.testing.assert_close(left.matrices, right.matrices)
+        torch.testing.assert_close(left.low, right.low)
+        self.assertEqual(right.adam.param_groups[0]["lr"], 5e-6)
+        self.assertFalse(torch.equal(left.master[0], right.master[0]))
+
     def test_lr_schedule(self):
         from train import learning_rate
         from packed import schedule
 
         rates = [learning_rate(step) for step, _, _ in schedule(0)]
         self.assertEqual(len(rates), 1152)
+        target = 1.8e-5 * (1_000_000_000 / 1152 / 12_600_000) ** 0.5
+        self.assertAlmostEqual(rates[63], target, places=15)
         for step, rate in enumerate(rates[:64], 1):
-            self.assertAlmostEqual(rate, step * 6.25e-7, places=14)
-        self.assertTrue(all(rate == 4e-5 for rate in rates[63:]))
+            self.assertAlmostEqual(rate, step * target / 64, places=14)
+        self.assertTrue(all(rate == rates[63] for rate in rates[63:]))
 
     def test_resume(self):
         import tempfile
@@ -201,7 +218,7 @@ class ResumeTest(unittest.TestCase):
                 m.train()
                 backward(m, sample(), 7)
                 opt.step(learning_rate(start + 1))
-                self.assertEqual(opt.adam.param_groups[0]["lr"], 4e-5)
+                self.assertEqual(opt.adam.param_groups[0]["lr"], learning_rate(64))
                 sync.sync()
             for a, b in zip(outer.chunks(), resumed.chunks(), strict=True):
                 torch.testing.assert_close(a, b, rtol=0, atol=0)

@@ -152,9 +152,17 @@ filters and other non-matrix parameters. Every 16 optimizer updates the workers
 reduce-scatter FP32 weights, apply Nesterov to the difference between the
 previous shared snapshot and the worker mean, then all-gather new weights.
 Only the outer snapshot and velocity are sharded. Local optimizer states persist.
-The inner learning rate warms up linearly from 6.25e-7 on step 1 to 4e-5
-on step 64, then stays constant through step 1152. Syncs and the stage transition preserve the schedule. Muon retains RMS-matched
-scaling. The outer LR is 0.7 and momentum is 0.6. There is no validation loop, automatic LR search or 12-hour cutoff.
+The default inner LR uses square-root scaling from the first AdamW SFT phase
+in [LFM3 Table 9](https://arxiv.org/pdf/2612.00514#page=19).
+The mean global batch is 1B / 1152 ≈ 868,056 tokens per local optimizer step
+across eight workers. The 16-step outer interval does not multiply this count.
+This gives a shared base LR estimate of `1.8e-5 * sqrt(868055.56 / 12600000)`.
+Override the target with `--lr`. The default warms up from 7.38212e-8 on step 1 to 4.72456e-6
+on step 64, then stays constant through step 1152. Syncs and the stage transition preserve the schedule. CMuon applies [RMS matching](https://arxiv.org/pdf/2502.16982#page=4) once per
+projection, multiplying the base by `0.2 * sqrt(max(rows, cols))` for the
+orthogonalized update. This yields coefficients of 4.276e-5 for 2048-square
+projections and 8.281e-5 for 7680-wide MLP matrices. Use `--muon-lr` only to
+override the base before this multiplier, leaving AdamW at `--lr`. The outer LR is 0.7 and momentum is 0.6. There is no validation loop, automatic LR search or 12-hour cutoff.
 
 | Stage | Targets | Local steps | Sync rounds | Packs per step per GPU | Reasoning weight | User weight |
 |---|---:|---:|---:|---:|---:|---:|

@@ -80,7 +80,7 @@ class Local:
         )
 
     @torch.no_grad()
-    def step(self, lr):
+    def step(self, lr, *, adam_lr=None):
         # Views keep checkpoints and the outer optimizer in the original layout.
         for group in self.groups:
             params = [self.matrices[i][rows] for i, rows in group]
@@ -115,7 +115,7 @@ class Local:
         for p, x in zip(self.other, self.master):
             x.grad = p.grad.float()
             p.grad = None
-        self.adam.param_groups[0]["lr"] = lr
+        self.adam.param_groups[0]["lr"] = lr if adam_lr is None else adam_lr
         self.adam.step()
         self.adam.zero_grad(set_to_none=True)
         for p, x in zip(self.other, self.master):
