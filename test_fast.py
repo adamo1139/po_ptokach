@@ -103,3 +103,55 @@ class FastPath(unittest.TestCase):
         torch.testing.assert_close(result, expected, rtol=0.02, atol=0.01)
         for p, q in zip(model.parameters(), ref.parameters(), strict=True):
             torch.testing.assert_close(p.grad, q.grad, rtol=0.1, atol=0.02)
+
+
+class ChunkedMuonTest(unittest.TestCase):
+    def test_independent_conv_projections(self):
+        from torch.optim import Muon
+
+        for batch_size in (1, 2, 4):
+            model = tiny().bfloat16()
+            opt = Local(model, batch_size=batch_size)
+            fused = model.model.layers[0].conv.in_proj.weight
+            idx = next(i for i, p in enumerate(opt.matrices) if p is fused)
+            # Compare to three independent PyTorch Muon parameters. The middle
+            # branch is deliberately much larger than both neighbours.
+            refs = [
+                torch.nn.Parameter(x.float().clone()) for x in fused.detach().chunk(3)
+            ]
+            reference = Muon(
+                refs,
+                lr=4e-5,
+                weight_decay=0.01,
+                adjust_lr_fn="match_rms_adamw",
+                eps=1e-7,
+            )
+            for _ in range(2):
+                for p in model.parameters():
+                    p.grad = torch.zeros_like(p)
+                fused.grad.normal_()
+                fused.grad.chunk(3)[1].mul_(100)
+                for q, g in zip(refs, fused.grad.chunk(3), strict=True):
+                    q.grad = g.float()
+                opt.step(4e-5)
+                reference.step()
+                self.assertIsNone(fused.grad)
+                actual = fused.float() + opt.low[idx]
+                torch.testing.assert_close(actual, torch.cat(refs), atol=2e-6, rtol=0.0)
+
+    def test_changing_one_branch_does_not_change_others(self):
+        a, b = tiny().bfloat16(), tiny().bfloat16()
+        opts = [Local(m, batch_size=4) for m in (a, b)]
+        for p, q in zip(a.parameters(), b.parameters(), strict=True):
+            p.grad = torch.randn_like(p)
+            q.grad = p.grad.clone()
+        b.model.layers[0].conv.in_proj.weight.grad.chunk(3)[1].zero_()
+        results = []
+        for opt, model in zip(opts, (a, b), strict=True):
+            opt.step(4e-5)
+            fused = model.model.layers[0].conv.in_proj.weight
+            idx = next(i for i, p in enumerate(opt.matrices) if p is fused)
+            results.append((fused.float() + opt.low[idx]).chunk(3))
+        for i in (0, 2):
+            self.assertTrue(torch.equal(results[0][i], results[1][i]))
+        self.assertFalse(torch.equal(results[0][1], results[1][1]))

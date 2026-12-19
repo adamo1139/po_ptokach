@@ -11,9 +11,8 @@ def nesterov(snapshot, velocity, mean, lr, momentum):
     snapshot.add_(delta, alpha=-lr).add_(velocity, alpha=-lr * momentum)
 
 
-def batched_muon(params, residuals, buffers, lr):
+def batched_muon(params, grads, residuals, buffers, lr):
     """Same Newton-Schulz polynomial as torch.optim.Muon, one norm per matrix."""
-    grads = [p.grad for p in params]
     torch._foreach_lerp_(buffers, grads, 1 - 0.95)
     g = torch.stack(torch._foreach_lerp(grads, buffers, 0.95))
     rows, cols = g.shape[-2:]
@@ -31,7 +30,16 @@ def batched_muon(params, residuals, buffers, lr):
         x = p.float().add_(low).mul_(1 - lr * 0.01).add_(update, alpha=-adjusted)
         p.copy_(x)
         low.copy_(x.sub_(p))
-        p.grad = None
+
+
+def projection_slices(name, shape):
+    """Match Lfm3ShortConv.forward's B, C, x ordering along the output axis."""
+    if name.endswith(".conv.in_proj.weight"):
+        rows, hidden = shape
+        if rows != 3 * hidden:
+            raise ValueError(f"Unexpected fused LFM3 projection {name}: {shape}")
+        return [slice(i * hidden, (i + 1) * hidden) for i in range(3)]
+    return [slice(0, shape[0])]
 
 
 class Local:
@@ -53,8 +61,10 @@ class Local:
         if batch_size < 1:
             raise ValueError("Muon batch size must be positive")
         groups = {}
+        names = {p: name for name, p in model.named_parameters()}
         for i, p in enumerate(self.matrices):
-            groups.setdefault(p.shape, []).append(i)
+            for rows in projection_slices(names[p], p.shape):
+                groups.setdefault(p[rows].shape, []).append((i, rows))
         self.groups = [
             indices[j : j + batch_size]
             for indices in groups.values()
@@ -71,35 +81,37 @@ class Local:
 
     @torch.no_grad()
     def step(self, lr):
+        # Views keep checkpoints and the outer optimizer in the original layout.
         for group in self.groups:
+            params = [self.matrices[i][rows] for i, rows in group]
+            grads = [self.matrices[i].grad[rows] for i, rows in group]
+            lows = [self.low[i][rows] for i, rows in group]
+            buffers = [self.momentum[i][rows] for i, rows in group]
             if len(group) > 1:
-                batched_muon(
-                    [self.matrices[i] for i in group],
-                    [self.low[i] for i in group],
-                    [self.momentum[i] for i in group],
-                    lr,
+                batched_muon(params, grads, lows, buffers, lr)
+            else:
+                x = params[0].float().add_(lows[0])
+                muon(
+                    [x],
+                    grads,
+                    buffers,
+                    lr=lr,
+                    weight_decay=0.01,
+                    momentum=0.95,
+                    nesterov=True,
+                    ns_coefficients=(3.4445, -4.775, 2.0315),
+                    ns_steps=5,
+                    eps=1e-7,
+                    adjust_lr_fn="match_rms_adamw",
+                    has_complex=False,
                 )
-                continue
-            i = group[0]
-            p, low, buf = self.matrices[i], self.low[i], self.momentum[i]
-            x = p.float().add_(low)
-            muon(
-                [x],
-                [p.grad],
-                [buf],
-                lr=lr,
-                weight_decay=0.01,
-                momentum=0.95,
-                nesterov=True,
-                ns_coefficients=(3.4445, -4.775, 2.0315),
-                ns_steps=5,
-                eps=1e-7,
-                adjust_lr_fn="match_rms_adamw",
-                has_complex=False,
-            )
-            p.copy_(x)
-            low.copy_(x.sub_(p))
-            p.grad = None
+                params[0].copy_(x)
+                lows[0].copy_(x.sub_(params[0]))
+            # All slices of one parameter share a shape bucket in row order.
+            for i, rows in group:
+                if rows.stop == self.matrices[i].shape[0]:
+                    self.matrices[i].grad = None
+            del grads
         for p, x in zip(self.other, self.master):
             x.grad = p.grad.float()
             p.grad = None

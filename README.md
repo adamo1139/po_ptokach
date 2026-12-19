@@ -89,7 +89,7 @@ highest allocated memory across workers (`round/max_peak_GiB`).
 
 The defaults use FlashAttention 2, BF16, compiled decoder layers, Liger
 RMSNorm and SwiGLU, Liger fused linear cross-entropy, a packed Triton width-7
-depthwise convolution, batched Muon and fused AdamW. The fused loss projects
+depthwise convolution, batched CMuon and fused AdamW. The fused loss projects
 each distinct loss-weight group separately with sum reduction. This preserves
 the denominator and avoids materializing the full sequence's logits.
 The convolution checks conversation IDs in both forward and backward.
@@ -102,7 +102,7 @@ settings when resuming a checkpoint.
 | `--no-liger` | Use PyTorch RMSNorm and SwiGLU |
 | `--no-fused-loss --chunk 512` | Use chunked PyTorch cross-entropy |
 | `--no-triton-conv` | Clear history with zero gaps in the PyTorch convolution path |
-| `--muon-batch 1` | Update one matrix at a time instead of up to four of the same shape |
+| `--muon-batch 1` | Process one independent projection at a time. Default 4 batches same-shaped projections together |
 | `--no-fused-adam` | Use ordinary AdamW for non-Muon parameters |
 | `--keep-layers 1` | Retain activations for the last block and checkpoint the rest. Default 0 checkpoints all blocks to limit VRAM at 16k |
 | `--cuda-graphs` | Request graph capture via Inductor reduce-overhead mode. Variable layouts may skip capture or use extra memory |
@@ -118,6 +118,18 @@ torchrun --standalone --nproc-per-node=8 train.py --out runs/base
 # Resume after an interruption, using the last completed checkpoint
 torchrun --standalone --nproc-per-node=8 train.py --resume runs/base/step-768 --out runs/resumed
 ```
+
+### CMuon inside MuLoCo
+
+Following [CMuon](https://arxiv.org/abs/2608.02502) and the
+[Qwen3.8-Flash-Next optimizer description](https://www.alibabacloud.com/blog/qwen-3-8-flash-next-a-new-architecture-towards-ultimate-cost-efficiency_603501),
+split fused parameters by function before orthogonalization. Each LFM3
+convolution input projection (6144 × 2048) becomes three 2048 × 2048 row
+views for B, C and x. Each gets its own normalization, five Newton–Schulz
+iterations and RMS-matched scale based on its own dimensions. Q, K, V and
+SwiGLU projections are already separate in this model. The Muon batch size
+only controls how many independent projections run together. Outer sync
+and model export retain the original parameter layout.
 
 Each worker has a full BF16 model and its own Muon momentum, low bits of
 matrix weights and FP32 AdamW state for embeddings, head, norms, convolution

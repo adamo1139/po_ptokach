@@ -183,6 +183,8 @@ def main():
         triton_conv=args.triton_conv,
         fused_adam=args.fused_adam,
         muon_batch=args.muon_batch,
+        inner_optimizer="CMuon",
+        muon_split="lfm3_conv_B_C_x",
         keep_layers=args.keep_layers,
         user_weight=USER_WEIGHT,
         lr=args.lr,
