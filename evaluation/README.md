@@ -1,5 +1,6 @@
 # Loopy Pica evaluation on rigga
 
+See [AntiDoom training and comparison](../anti/README.md) for the post-GPQA experiment.
 Run from the trainer checkout. The launcher uses the existing training Python
 to check the Hub weight hash against the merge and pins the resolved revision
 in `$ROOT/eval/model-revision`. It defaults to the NVMe project directory.

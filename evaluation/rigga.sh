@@ -40,8 +40,24 @@ Path("model-revision").write_text(info.sha+"\n")
 PY
 fi
 revision=$(cat model-revision)
+anti_out=$work/loopy-pica-antidoom
+if [[ ${ANTIDOOM:-0} == 1 ]]; then
+    [[ -s "$anti_out/ftpo.json" ]] || { echo "Missing AntiDoom checkpoint" >&2; exit 1; }
+    model=$anti_out
+    revision=main
+fi
 printf 'GPU %s | %s @ %s\n' "$CUDA_VISIBLE_DEVICES" "$model" "$revision"
 case "${1:-}" in
+    anti-probe|anti-fit)
+        [[ -d antidoom/.git ]] || git clone --depth 1 https://github.com/Liquid4All/antidoom.git
+        git -C antidoom rev-parse HEAD | tee anti-revision
+        [[ -x .judge/bin/python ]] || uv venv --python 3.12 .judge
+        source .judge/bin/activate
+        uv pip install 'transformers==5.24.1' tqdm 'jinja2>=3.1.6' datasets requests pyyaml
+        export PYTHONPATH=$work/antidoom/src
+        exec python -u "$here/../anti/collect.py" "${1#anti-}" "$model" "$revision" "$train_python" \
+            --out "$anti_out" --port "${PORT:-8000}" --workers "${WORKERS:-128}" --target "${PAIRS:-20000}"
+        ;;
     serve|serve8)
         if [[ ! -x .serve/bin/vllm ]]; then
             [[ -x .serve/bin/python ]] || uv venv --python 3.12 .serve
@@ -137,5 +153,5 @@ PY
         printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$work/results/command.txt"
         python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$work/results/runner.log"
         ;;
-    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve8|serve|ifeval|gpqa|codesota|pl|en}" >&2; exit 2 ;;
+    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve8|serve|anti-probe|anti-fit|ifeval|gpqa|codesota|pl|en}" >&2; exit 2 ;;
 esac
