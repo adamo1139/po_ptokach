@@ -124,10 +124,20 @@ class SyncTest(unittest.TestCase):
 
 
 class ResumeTest(unittest.TestCase):
+    def test_lr_schedule(self):
+        from train import learning_rate
+        from packed import schedule
+
+        rates = [learning_rate(step) for step, _, _ in schedule(0)]
+        self.assertEqual(len(rates), 1152)
+        for step, rate in enumerate(rates[:64], 1):
+            self.assertAlmostEqual(rate, step * 6.25e-7, places=14)
+        self.assertTrue(all(rate == 4e-5 for rate in rates[63:]))
+
     def test_resume(self):
         import tempfile
         from pathlib import Path
-        from train import save, restore, verify_packing
+        from train import learning_rate, save, restore, verify_packing
         from muloco import Local, Outer
 
         with tempfile.TemporaryDirectory() as init:
@@ -140,7 +150,7 @@ class ResumeTest(unittest.TestCase):
         local = Local(model)
         outer = Outer(local, 0, 1)
         backward(model, sample(), 7)
-        local.step(1e-4)
+        local.step(learning_rate(64))
         outer.sync()
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
@@ -151,7 +161,8 @@ class ResumeTest(unittest.TestCase):
             isolate_convolutions(loaded)
             inner = Local(loaded)
             resumed = Outer(inner, 0, 1)
-            self.assertEqual(restore(folder, inner, resumed, {}), 64)
+            start = restore(folder, inner, resumed, {})
+            self.assertEqual(start, 64)
             for (name, p), (name2, q) in zip(
                 model.named_parameters(), loaded.named_parameters(), strict=True
             ):
@@ -163,7 +174,8 @@ class ResumeTest(unittest.TestCase):
             for m, opt, sync in [(model, local, outer), (loaded, inner, resumed)]:
                 m.train()
                 backward(m, sample(), 7)
-                opt.step(1e-4)
+                opt.step(learning_rate(start + 1))
+                self.assertEqual(opt.adam.param_groups[0]["lr"], 4e-5)
                 sync.sync()
             for a, b in zip(outer.chunks(), resumed.chunks(), strict=True):
                 torch.testing.assert_close(a, b, rtol=0, atol=0)

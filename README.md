@@ -95,8 +95,10 @@ filters and other non-matrix parameters. Every 64 optimizer updates the workers
 reduce-scatter FP32 weights, apply Nesterov to the difference between the
 previous shared snapshot and the worker mean, then all-gather new weights.
 Only the outer snapshot and velocity are sharded. Local optimizer states persist.
-Initial tuning assumptions are peak LR 2e-5 with RMS-matched Muon scaling,
-32-step warmup, cosine decay, outer LR 0.7 and momentum 0.6. Validate loss on
+The inner learning rate warms up linearly from 6.25e-7 on step 1 to 4e-5
+on step 64, then stays constant through step 1152. Syncs, checkpoint resumes
+and the stage transition preserve the schedule. Muon retains RMS-matched
+scaling. The outer LR is 0.7 and momentum is 0.6. Validate loss on
 the target machine. There is no automatic LR search or 12-hour cutoff.
 
 | Stage | Targets | Local steps | Sync rounds | Packs per step per GPU | Reasoning weight | User weight |

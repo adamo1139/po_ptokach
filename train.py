@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import math
 import os
 from pathlib import Path
 import time
@@ -14,6 +13,14 @@ from muloco import Local, Outer
 from network import backward, forward, isolate_convolutions
 from packed import USER_WEIGHT, CONTEXT, Packed, WORKERS, SYNC, STAGES, schedule
 from prepare import FILTER, MODEL
+
+DEFAULT_LR = 4e-5
+WARMUP_STEPS = 64
+
+
+def learning_rate(step, target=DEFAULT_LR):
+    """Use the absolute, one-based local optimizer step across both stages."""
+    return target * min(step / WARMUP_STEPS, 1.0)
 
 
 def start_tracking(rank, settings, resume=None, benchmark=0):
@@ -105,7 +112,7 @@ def main():
     parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--out", type=Path, default=Path("runs/base"))
     parser.add_argument("--resume", type=Path)
-    parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--outer-lr", type=float, default=0.7)
     parser.add_argument("--momentum", type=float, default=0.6)
     parser.add_argument(
@@ -142,6 +149,8 @@ def main():
         meta=meta,
         user_weight=USER_WEIGHT,
         lr=args.lr,
+        warmup_steps=WARMUP_STEPS,
+        lr_schedule="linear_warmup_then_constant",
         outer_lr=args.outer_lr,
         momentum=args.momentum,
     )
@@ -181,17 +190,15 @@ def main():
         norm = torch.nn.utils.clip_grad_norm_(
             model.parameters(), 1.0, error_if_nonfinite=True
         )
-        scale = min(step / 32, 1.0) * (
-            0.55 + 0.45 * math.cos(math.pi * max(0, step - 32) / (steps - 32))
-        )
-        inner.step(args.lr * scale)
+        lr = learning_rate(step, args.lr)
+        inner.step(lr)
         round_loss.add_(total.double(), alpha=count)
         metrics = {}
         if run is not None:
             metrics = {
                 "train/rank0_loss": total.item(),
                 "train/rank0_grad_norm": norm.item(),
-                "train/lr": args.lr * scale,
+                "train/lr": lr,
                 "train/tokens": tokens_seen,
                 "train/batch_tokens": count * WORKERS,
                 "train/reasoning_weight": weight,
@@ -199,7 +206,7 @@ def main():
             }
         if rank == 0:
             print(
-                f"{step}/{steps} local_loss={total.item():.5f} grad_norm={norm.item():.4f}",
+                f"{step}/{steps} lr={lr:.6g} local_loss={total.item():.5f} grad_norm={norm.item():.4f}",
                 flush=True,
             )
         if step % SYNC == 0 or step - start == trial:
