@@ -7,7 +7,7 @@ from evaluation.thinking import generate
 
 
 class ThinkingTest(unittest.TestCase):
-    def completion(self, text, finish="stop"):
+    def completion(self, text, finish="stop", task="ifeval"):
         response = {
             "choices": [dict(text=text, finish_reason=finish)],
             "usage": {"completion_tokens": 9},
@@ -16,15 +16,24 @@ class ThinkingTest(unittest.TestCase):
             "evaluation.thinking.urlopen",
             return_value=io.BytesIO(json.dumps(response).encode()),
         ) as send:
-            result = generate("http://localhost/v1", "test", [124894, 1], 24000)
+            result = generate("http://localhost/v1", "test", [124894, 1], 24000, task)
             payload = json.loads(send.call_args.args[0].data)
             self.assertFalse(payload["add_special_tokens"])
             self.assertFalse(payload["skip_special_tokens"])
             self.assertEqual(payload["prompt"], [124894, 1])
-            self.assertEqual(payload["temperature"], 0)
+            expected = (0.1, 50, 1.0, 1.1) if task == "ifeval" else (1.0, 20, 0.95, 1.0)
+            self.assertEqual(
+                tuple(
+                    payload[k]
+                    for k in ("temperature", "top_k", "top_p", "repetition_penalty")
+                ),
+                expected,
+            )
             self.assertEqual(payload["max_tokens"], 24000)
-            self.assertEqual(payload["repetition_penalty"], 1.05)
             return result
+
+    def test_gpqa_sampling(self):
+        self.completion("reason</think>B", task="gpqa")
 
     def test_only_final_answer(self):
         result = self.completion("A or B?</think>\n\nB")

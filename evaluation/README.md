@@ -21,8 +21,11 @@ Both runs require reasoning. The client renders the pinned template with
 the stripped final answer following a nonempty, closed reasoning block.
 Missing answers count as failures. A truncated final answer is scored as
 returned. Check the truncation count before interpreting the results.
-The defaults are 128 concurrent requests, greedy decoding, repetition penalty
-1.05 and 24,000 generated tokens including reasoning. Override `WORKERS` or
+Each prompt gets one sampled completion. We use the [LiquidAI LFM3 recommendations](https://huggingface.co/LiquidAI/LFM3-1.7B)
+as starting points for Loopy Pica. IFEval uses general sampling (temperature
+0.1, top-k 50, top-p 1.0, repetition penalty 1.1). GPQA uses STEM sampling
+(temperature 1.0, top-k 20, top-p 0.95, repetition penalty 1.0).
+The defaults are 128 concurrent requests and 24,000 generated tokens including reasoning. Override `WORKERS` or
 `MAX_TOKENS` per run. Results go to `$ROOT/eval/results/*-thinking-*/`.
 
 [Wróbel SFT-v2](https://huggingface.co/SlayerLab/Wrobel-1.7B-SFT)
@@ -89,5 +92,5 @@ serves BF16 chat on localhost with a 32K context. Test it with:
 ```bash
 curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"RockTheBoat/loopy-pica-1.7B-SFT","messages":[{"role":"user","content":"Jak nazywa się stolica Polski?"}],"chat_template_kwargs":{"enable_thinking":true},"max_tokens":24000,"temperature":0}'
+  -d '{"model":"RockTheBoat/loopy-pica-1.7B-SFT","messages":[{"role":"user","content":"Jak nazywa się stolica Polski?"}],"chat_template_kwargs":{"enable_thinking":true},"max_tokens":24000,"temperature":0.1,"top_k":50,"top_p":1.0,"repetition_penalty":1.1}'
 ```

@@ -33,13 +33,18 @@ def gpqa_rows():
     return rows
 
 
-def generate(url, model, ids, limit):
+SAMPLING = {
+    "ifeval": dict(temperature=0.1, top_k=50, top_p=1.0, repetition_penalty=1.1),
+    "gpqa": dict(temperature=1.0, top_k=20, top_p=0.95, repetition_penalty=1.0),
+}
+
+
+def generate(url, model, ids, limit, task):
     body = dict(
         model=model,
         prompt=ids,
         add_special_tokens=False,
-        temperature=0,
-        repetition_penalty=1.05,
+        **SAMPLING[task],
         max_tokens=limit,
         skip_special_tokens=False,
         stop=["<|im_end|>"],
@@ -133,7 +138,7 @@ def main():
     out.mkdir(parents=True)
     (out / "settings.json").write_text(
         json.dumps(
-            dict(vars(a), enable_thinking=True, temperature=0, repetition_penalty=1.05),
+            dict(vars(a), enable_thinking=True, **SAMPLING[a.task]),
             indent=2,
         )
     )
@@ -144,7 +149,7 @@ def main():
         ThreadPoolExecutor(a.workers) as pool,
     ):
         futures = {
-            pool.submit(generate, url, a.model, p, a.limit): i
+            pool.submit(generate, url, a.model, p, a.limit, a.task): i
             for i, p in enumerate(prompts)
         }
         try:
