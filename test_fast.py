@@ -16,6 +16,7 @@ class FastPath(unittest.TestCase):
         from unittest.mock import Mock
 
         model = Mock(device=torch.device("cpu"), _packed_triton=True)
+        model.model.return_value.last_hidden_state = torch.zeros(1, 7, 32)
         for backend in ("flash_attention_2", "kernels-community/flash-attn2"):
             model.config._attn_implementation = backend
             forward(model, sample())
