@@ -1,6 +1,9 @@
 """Stream randomly ordered Step shards until the target token count is reached."""
 
 import argparse
+import importlib.util
+import sys
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import random
@@ -113,7 +116,106 @@ def encode_messages(tokenizer, messages):
     return ids, mask
 
 
-def collect(shards, open_shard, tokenizer, pool, budget, seed, fraction=1.0):
+def load_engine(path, threads):
+    # Transformers pins 0.23 for chat rendering. Load the independently
+    # installed 1.0 package under a private name for native batch encoding.
+    name = "tokenizers_v1"
+    if name not in sys.modules:
+        init = Path(__file__).resolve().parent / ".tok-v1/tokenizers/__init__.py"
+        if not init.is_file():
+            raise SystemExit(
+                "Run: uv pip install --target .tok-v1 --no-deps tokenizers==1.0.0"
+            )
+        spec = importlib.util.spec_from_file_location(name, init)
+        native = importlib.util.module_from_spec(spec)
+        sys.modules[name] = native
+        spec.loader.exec_module(native)
+    native = sys.modules[name]
+    if native.__version__ != "1.0.0":
+        raise RuntimeError("Expected tokenizers 1.0.0 in .tok-v1")
+    native.set_max_threads(threads)
+    engine = native.Tokenizer.from_file(str(path)).compile()
+    for tag in ("<think>", "</think>"):
+        if engine.encode(tag, add_special_tokens=False).ids != [
+            engine.token_to_id(tag)
+        ]:
+            raise ValueError(f"{tag} must be a single LFM3 token")
+    return engine
+
+
+def encode_batch(tokenizer, engine, dialogs):
+    rendered = tokenizer.apply_chat_template(
+        dialogs, tokenize=False, add_generation_prompt=False, preserve_thinking=True
+    )
+    # v1 doesn't return offsets. Split only next to the atomic LFM3 think
+    # tags inserted by the template. Literal tags in user content stay intact.
+    parts = []
+    sizes = []
+    for text, messages in zip(rendered, dialogs, strict=True):
+        expected = sum(m["role"] == "assistant" for m in messages)
+        segments = re.split(START + "|" + END, text)
+        if len(segments) != 2 * expected + 1 or any(
+            not segments[i - 1].endswith("<think>")
+            or not segments[i + 1].startswith("</think>")
+            for i in range(1, len(segments), 2)
+        ):
+            raise ValueError("Missing or misplaced reasoning marker")
+        sizes.append(len(segments))
+        parts.extend(segments)
+    encodings = iter(engine.encode_batch(parts, add_special_tokens=False))
+    for size in sizes:
+        arrays = [np.from_dlpack(next(encodings).ids_dlpack) for _ in range(size)]
+        ids = np.concatenate(arrays, dtype="<u4", casting="unsafe")
+        mask = np.empty(len(ids), dtype=np.uint8)
+        offset = 0
+        for i, arr in enumerate(arrays):
+            if i % 2 and not len(arr):
+                raise ValueError("Empty reasoning tokens")
+            mask[offset : offset + len(arr)] = i % 2
+            offset += len(arr)
+        yield ids, mask
+
+
+def compress_dialog(pair):
+    x, m = pair
+    return len(x), zlib.compress(x.tobytes() + m.tobytes(), 1)
+
+
+def batches(stream, rng, fraction, batch_size):
+    batch = []
+    chars = 0
+    for row in ijson.items(stream, "item", use_float=True):
+        if rng.random() >= fraction:
+            continue
+        messages = marked_messages(row)
+        if messages is None:
+            continue
+        batch.append(messages)
+        chars += sum(
+            len(m.get("content") or "") + len(m.get("reasoning_content") or "")
+            for m in messages
+        )
+        if len(batch) >= batch_size or chars >= 4 * 1024**2:
+            yield batch
+            batch = []
+            chars = 0
+    if batch:
+        yield batch
+
+
+def collect(
+    shards,
+    open_shard,
+    tokenizer,
+    pool,
+    budget,
+    seed,
+    fraction=1.0,
+    *,
+    engine=None,
+    batch_size=64,
+    threads=1,
+):
     """Cache encoded examples by shard, stopping as soon as the budget is met."""
     names = sorted(shards)
     random.Random(seed).shuffle(names)
@@ -121,14 +223,17 @@ def collect(shards, open_shard, tokenizer, pool, budget, seed, fraction=1.0):
     used = []
     count = 0
     bytes_read = 0
-    with tqdm(
-        total=budget,
-        desc="Pobieranie i tokenizacja",
-        unit="tok",
-        unit_scale=True,
-        dynamic_ncols=True,
-        disable=None,
-    ) as bar:
+    with (
+        ThreadPoolExecutor(max_workers=min(threads, 8)) as compressors,
+        tqdm(
+            total=budget,
+            desc="Pobieranie i tokenizacja",
+            unit="tok",
+            unit_scale=True,
+            dynamic_ncols=True,
+            disable=None,
+        ) as bar,
+    ):
         for i, name in enumerate(names):
             path = pool / f"{i}.dat"
             used.append(name)
@@ -146,25 +251,25 @@ def collect(shards, open_shard, tokenizer, pool, budget, seed, fraction=1.0):
                 tmp = path.with_suffix(".partial")
                 with open_shard(name) as stream, tmp.open("wb") as out:
                     last = 0
-                    for row in ijson.items(stream, "item", use_float=True):
+                    for batch in batches(stream, rng, fraction, batch_size):
                         if stream.tell() - last >= 4 << 20:
                             last = stream.tell()
                             bar.set_postfix_str(
                                 f"plik {i + 1}/{len(names)}, JSON {(bytes_read + last) / 1e9:.2f} GB"
                             )
-                        if rng.random() >= fraction:
-                            continue
-                        messages = marked_messages(row)
-                        if messages is None:
-                            continue
-                        x, m = encode_messages(tokenizer, messages)
-                        n = len(x)
-                        raw = zlib.compress(x.tobytes() + m.tobytes(), 1)
-                        out.write(struct.pack("<II", n, len(raw)))
-                        index.append((path, out.tell(), len(raw), n))
-                        out.write(raw)
-                        bar.update(min(n, budget - count))
-                        count += n
+                        encoded = (
+                            encode_batch(tokenizer, engine, batch)
+                            if engine is not None
+                            else (encode_messages(tokenizer, m) for m in batch)
+                        )
+                        for n, raw in compressors.map(compress_dialog, encoded):
+                            out.write(struct.pack("<II", n, len(raw)))
+                            index.append((path, out.tell(), len(raw), n))
+                            out.write(raw)
+                            bar.update(min(n, budget - count))
+                            count += n
+                            if count >= budget:
+                                break
                         if count >= budget:
                             break
                     bytes_read += stream.tell()
@@ -257,10 +362,12 @@ def pack(rows, dest, budget):
 
 
 def main():
-    from huggingface_hub import HfApi, HfFileSystem
+    from huggingface_hub import HfApi, HfFileSystem, hf_hub_download
     from transformers import AutoTokenizer
 
     p = argparse.ArgumentParser()
+    p.add_argument("--threads", type=int, default=16)
+    p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--tokens", type=int, default=10**9)
     p.add_argument("--fraction", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=42)
@@ -268,6 +375,8 @@ def main():
     p.add_argument("--revision", default="main")
     p.add_argument("--source-revision", default="main")
     a = p.parse_args()
+    if min(a.threads, a.batch_size) < 1:
+        p.error("Thread count and batch size must be positive")
     if not 0 < a.fraction <= 1 or a.tokens <= 0:
         p.error("Invalid fraction or token budget")
     if a.out.exists():
@@ -278,15 +387,20 @@ def main():
     tok = AutoTokenizer.from_pretrained(MODEL, revision=model_sha)
     if not tok.is_fast or tok.eos_token_id is None:
         raise ValueError("Need a fast tokenizer with EOS")
-    encode(
-        tok,
-        {
-            "conversations": [
-                {"role": "user", "content": "Hi"},
-                {"role": "assistant", "reasoning_content": "test", "content": "Hello"},
-            ]
-        },
+    engine = load_engine(
+        hf_hub_download(MODEL, "tokenizer.json", revision=model_sha), a.threads
     )
+    print(f"tokenizers 1.0.0 | {a.threads} wątków | batch {a.batch_size}", flush=True)
+    check = {
+        "conversations": [
+            {"role": "user", "content": "<think>test</think>"},
+            {"role": "assistant", "reasoning_content": "żółć 世界", "content": "Hello"},
+        ]
+    }
+    reference = encode(tok, check)
+    actual = next(encode_batch(tok, engine, [marked_messages(check)]))
+    for old, new in zip(reference, actual):
+        np.testing.assert_array_equal(old, new)
     info = api.dataset_info(SOURCE, revision=a.source_revision)
     shards = sorted(
         s.rfilename
@@ -298,7 +412,7 @@ def main():
     pool = (
         Path("pool")
         / FILTER
-        / "encoded-v1"
+        / "encoded-tokenizers-1.0.0"
         / f"{info.sha}-{model_sha}-{a.seed}-{a.fraction}-{a.tokens}"
     )
     pool.mkdir(parents=True, exist_ok=True)
@@ -309,7 +423,18 @@ def main():
             f"datasets/{SOURCE}@{info.sha}/{name}", "rb", block_size=16 << 20
         )
 
-    index, used = collect(shards, open_shard, tok, pool, a.tokens, a.seed, a.fraction)
+    index, used = collect(
+        shards,
+        open_shard,
+        tok,
+        pool,
+        a.tokens,
+        a.seed,
+        a.fraction,
+        engine=engine,
+        batch_size=a.batch_size,
+        threads=a.threads,
+    )
     a.out.mkdir(parents=True, exist_ok=False)
     stats = pack(shuffled(index, a.tokens), a.out, a.tokens)
     stats.update(
@@ -322,6 +447,7 @@ def main():
         model=MODEL,
         model_revision=model_sha,
         tokenizer=MODEL,
+        tokenizers_version="1.0.0",
         tokenizer_revision=model_sha,
         eos=tok.eos_token_id,
     )

@@ -21,12 +21,21 @@ OMP_NUM_THREADS=1 python -m unittest -v
 ## Prepare data
 
 ```bash
-python prepare.py
+uv pip install --target .tok-v1 --no-deps tokenizers==1.0.0
+python -u prepare.py --threads 16 --batch-size 64
 ```
 
+The extra install is needed once on the preparation machine. Transformers
+requires tokenizers 0.23 for chat rendering. The script loads the isolated
+1.0.0 engine for native parallel batch encoding. Reasoning boundaries sit next
+to atomic LFM3 think tags. Startup compares IDs and masks to the offset-based
+reference. Compression runs in parallel and preserves input order. Changing
+thread count or batch size reuses the same v1 cache. Earlier 0.23 caches stay
+separate. An interrupted shard restarts from its beginning.
+
 The sampler shuffles the list of raw JSON shards with seed 42. It opens
-one at a time, filtering and tokenizing as it reads. It stops inside the
-current shard as soon as it has enough qualifying tokens, then shuffles the
+one at a time, filtering and tokenizing as it reads. It stops at the first
+batch with enough qualifying tokens, then shuffles the
 selected conversations locally and trims to exactly 1B targets. Network usage
 depends on the rejection rate and read-ahead. The progress bar shows JSON
 bytes consumed this run, excluding cached shards and transport overhead.

@@ -55,6 +55,72 @@ class DataTest(unittest.TestCase):
             calls[1]["arguments"] = bad
             self.assertIsNone(marked_messages(self.row))
 
+    def test_v1_batch_parity(self):
+        from huggingface_hub.constants import HF_HUB_CACHE
+        from transformers import AutoTokenizer
+        from prepare import MODEL, load_engine, encode_batch
+
+        root = (
+            Path(HF_HUB_CACHE) / ("models--" + MODEL.replace("/", "--")) / "snapshots"
+        )
+        snapshot = next(
+            (
+                p
+                for p in root.glob("*")
+                if (p / "chat_template.jinja").is_file()
+                and (p / "tokenizer.json").is_file()
+            ),
+            None,
+        )
+        if snapshot is None or not Path(__file__).with_name(".tok-v1").is_dir():
+            self.skipTest("Requires cached LFM3 tokenizer and local tokenizers 1.0.0")
+        tok = AutoTokenizer.from_pretrained(snapshot, local_files_only=True)
+        engine = load_engine(snapshot / "tokenizer.json", 4)
+        tool = {
+            "conversations": [
+                {"role": "user", "content": "Calculate 3+7."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "  世界 żółć 🌊\n",
+                    "tool_calls": [
+                        {"function": {"name": "add", "arguments": '{"x":3,"y":7}'}}
+                    ],
+                },
+                {"role": "tool", "content": "10"},
+                {
+                    "role": "assistant",
+                    "content": "10",
+                    "reasoning_content": "Check: 3 + 7 = 10.",
+                },
+            ]
+        }
+        rows = [self.row, tool] * 20
+        expected = [encode(tok, row) for row in rows[:2]]
+        actual = encode_batch(tok, engine, [marked_messages(row) for row in rows])
+        for (x, m), (ids, mask) in zip(expected * 20, actual, strict=True):
+            np.testing.assert_array_equal(x, ids)
+            np.testing.assert_array_equal(m, mask)
+        with tempfile.TemporaryDirectory() as d:
+            budget = sum(len(x) for x, _ in expected) * 20
+            paths = []
+            for threads, batch in [(1, 1), (4, 16)]:
+                pool = Path(d) / str(threads)
+                pool.mkdir()
+                idx, _ = collect(
+                    ["only"],
+                    lambda _: io.BytesIO(json.dumps(rows).encode()),
+                    tok,
+                    pool,
+                    budget,
+                    42,
+                    engine=load_engine(snapshot / "tokenizer.json", threads),
+                    threads=threads,
+                    batch_size=batch,
+                )
+                paths.append(idx[0][0].read_bytes())
+            self.assertEqual(paths[0], paths[1])
+
     def test_mask(self):
         ids, mask = encode(self.tok, self.row)
         self.assertEqual(mask[ids == 1].tolist(), [0, 1, 0, 1])
