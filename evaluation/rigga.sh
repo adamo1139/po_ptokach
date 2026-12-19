@@ -58,8 +58,9 @@ PY
         exec vllm serve "$model" --revision "$revision" --tokenizer-revision "$revision" \
           --data-parallel-size "$replicas" --tensor-parallel-size 1 --api-server-count 1 \
           --host 127.0.0.1 --port "${PORT:-8000}" --dtype bfloat16 \
-          --generation-config vllm --max-model-len "${MAX_LEN:-32768}" --gpu-memory-utilization 0.80 --enforce-eager \
-          --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder
+          --generation-config vllm --max-model-len "${MAX_LEN:-73728}" --gpu-memory-utilization 0.80 --enforce-eager \
+          --reasoning-parser qwen3 --reasoning-config '{"reasoning_start_str":"<think>","reasoning_end_str":"</think>"}' \
+          --enable-auto-tool-choice --tool-call-parser qwen3_coder
         ;;
     ifeval|gpqa)
         [[ -x .judge/bin/python ]] || uv venv --python 3.12 .judge
@@ -88,7 +89,7 @@ nltk.sent_tokenize("First sentence. Second sentence.")
 PYTHON
         fi
         exec python -u "$here/thinking.py" "$1" "$model" "$revision" --port "${PORT:-8000}" \
-            --workers "${WORKERS:-128}" --limit "${MAX_TOKENS:-24000}"
+            ${WORKERS:+--workers "$WORKERS"} ${MAX_TOKENS:+--limit "$MAX_TOKENS"}
         ;;
     pl|en)
         # Independent check, not a result produced by the CodeSOTA runner.

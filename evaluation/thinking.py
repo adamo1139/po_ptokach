@@ -111,7 +111,7 @@ def rescore_gpqa(run):
 SAMPLING = dict(temperature=0.7, top_k=40, top_p=0.95, repetition_penalty=1.05)
 
 
-def generate(url, model, ids, limit):
+def generate(url, model, ids, limit, budget=None):
     body = dict(
         model=model,
         prompt=ids,
@@ -121,12 +121,14 @@ def generate(url, model, ids, limit):
         skip_special_tokens=False,
         stop=["<|im_end|>"],
     )
+    if budget is not None:
+        body["thinking_token_budget"] = budget
     req = Request(
         url + "/completions",
         json.dumps(body).encode(),
         {"Content-Type": "application/json"},
     )
-    with urlopen(req, timeout=1800) as response:
+    with urlopen(req, timeout=14400) as response:
         result = json.load(response)
     choice = result["choices"][0]
     reasoning, end, answer = choice["text"].partition("</think>")
@@ -171,9 +173,12 @@ def main():
     parser.add_argument("model")
     parser.add_argument("revision")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--workers", type=int, default=128)
-    parser.add_argument("--limit", type=int, default=24000)
+    parser.add_argument("--workers", type=int)
+    parser.add_argument("--limit", type=int)
     a = parser.parse_args()
+    if a.limit is None:
+        a.limit = 65536 if a.task == "gpqa" else 24000
+    a.thinking_token_budget = None
     url = f"http://127.0.0.1:{a.port}/v1"
     with urlopen(url + "/models", timeout=10) as response:
         served = next(m for m in json.load(response)["data"] if m["id"] == a.model)
@@ -190,6 +195,16 @@ def main():
     else:
         rows, a.dataset_sha256 = gpqa_rows()
         a.dataset_url = GPQA_URL
+    if a.workers is None:
+        a.workers = len(rows) if a.task == "gpqa" else 128
+    if a.task == "gpqa":
+        # The forced closing marker also consumes a generated token.
+        close = tok.encode("</think>", add_special_tokens=False)
+        a.thinking_token_budget = a.limit - 1024 - len(close)
+        if a.thinking_token_budget < 1:
+            parser.error(
+                "GPQA needs room for reasoning, </think> and 1024 answer tokens"
+            )
     prompts = []
     for row in rows:
         rendered = tok.apply_chat_template(
@@ -204,6 +219,15 @@ def main():
         if len(ids) + a.limit > served["max_model_len"]:
             raise ValueError("Increase MAX_LEN on the server or lower MAX_TOKENS")
         prompts.append(ids)
+    if a.thinking_token_budget is not None:
+        probe = generate(url, a.model, prompts[0], 16, 8)
+        if not probe["reasoning_closed"]:
+            raise RuntimeError(
+                "vLLM did not close the short reasoning probe. Restart with the updated serve8 launcher."
+            )
+    print(
+        f"{a.workers} workers, {a.limit} max tokens, thinking budget {a.thinking_token_budget}"
+    )
     from datetime import datetime
 
     out = Path("results") / f"{a.task}-thinking-{datetime.now():%Y%m%d-%H%M%S}"
@@ -221,7 +245,7 @@ def main():
         ThreadPoolExecutor(a.workers) as pool,
     ):
         futures = {
-            pool.submit(generate, url, a.model, p, a.limit): i
+            pool.submit(generate, url, a.model, p, a.limit, a.thinking_token_budget): i
             for i, p in enumerate(prompts)
         }
         try:

@@ -107,6 +107,22 @@ class ThinkingTest(unittest.TestCase):
             self.assertEqual(payload["max_tokens"], 24000)
             return result
 
+    def test_gpqa_budget(self):
+        data = {
+            "choices": [{"text": "private</think>B", "finish_reason": "stop"}],
+            "usage": {"completion_tokens": 12},
+        }
+        with patch(
+            "evaluation.thinking.urlopen",
+            return_value=io.BytesIO(json.dumps(data).encode()),
+        ) as send:
+            result = generate("http://localhost/v1", "test", [124901], 65536, 64511)
+        payload = json.loads(send.call_args.args[0].data)
+        self.assertEqual(payload["thinking_token_budget"], 64511)
+        self.assertEqual(payload["max_tokens"], 65536)
+        self.assertEqual(result["response"], "B")
+        self.assertNotIn("private", json.dumps(result))
+
     def test_shared_sampling(self):
         self.completion("reason</think>B")
 

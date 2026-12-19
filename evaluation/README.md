@@ -8,7 +8,7 @@ in `$ROOT/eval/model-revision`. It defaults to the NVMe project directory.
 Run `bash evaluation/rigga.sh serve8` to dedicate GPUs 0–7 to a single
 OpenAI-compatible endpoint at `http://127.0.0.1:8000/v1`. Each GPU serves
 a full model replica. Send concurrent requests to exercise all eight.
-The default context limit is 32,768 tokens. Set `MAX_LEN` to change it.
+The default context limit is 73,728 tokens. Set `MAX_LEN` to change it.
 Leave it running and use a second terminal in the trainer checkout.
 
 ```bash
@@ -24,7 +24,13 @@ returned. Check the truncation count before interpreting the results.
 Each prompt gets one sampled completion.
 Both tasks use temperature 0.7, top-p 0.95, top-k 40 and repetition penalty 1.05.
 The evaluator discards reasoning text, including truncated reasoning.
-The defaults are 128 concurrent requests and 24,000 generated tokens including reasoning. Override `WORKERS` or
+IFEval uses 128 concurrent requests and 24,000 generated tokens.
+GPQA submits all 198 questions concurrently after a short closure probe.
+Its 65,536 generated tokens include up to 64,511 reasoning tokens, a one-token
+`</think>` and at least 1,024 available answer tokens if the budget is reached.
+[vLLM forces the closing marker](https://docs.vllm.ai/en/v0.34.0/features/reasoning_outputs/)
+only when needed. Earlier natural closure leaves more room for the answer.
+Override `WORKERS` or
 `MAX_TOKENS` per run. Results go to `$ROOT/eval/results/*-thinking-*/`.
 
 [Wróbel SFT-v2](https://huggingface.co/SlayerLab/Wrobel-1.7B-SFT)
@@ -95,7 +101,7 @@ EOS or chat template. Ties count as errors. They use 16 sentences per batch.
 Results in `$ROOT/eval/results/independent-*.json` are separate from CodeSOTA.
 
 The optional [vLLM server](https://docs.liquid.ai/deployment/gpu-inference/vllm)
-serves BF16 chat on localhost with a 32K context. Test it with:
+serves BF16 chat on localhost with a 72K context. Test it with:
 
 ```bash
 curl -fsS http://127.0.0.1:8000/v1/chat/completions \
