@@ -22,7 +22,8 @@ from the trainer checkout run the probe first.
 bash evaluation/rigga.sh anti-probe
 ```
 
-This checks 512 held-out prompts for trainable repetition inside reasoning.
+The probe submits all 512 held-out prompts concurrently to check for repetition
+inside reasoning. Set `WORKERS` to cap in-flight requests.
 It reports the fraction with a detectable loop boundary and the number
 of length stops separately. It uses the benchmark sampler (0.7, top-p
 0.95, top-k 40, repetition penalty 1.05) and a 4,000-token cap.

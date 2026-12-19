@@ -62,7 +62,7 @@ case "${1:-}" in
         uv pip install 'transformers==5.24.1' tqdm 'jinja2>=3.1.6' datasets requests pyyaml
         export PYTHONPATH=$work/antidoom/src
         exec python -u "$here/../anti/collect.py" "${1#anti-}" "$model" "$revision" "$train_python" \
-            --out "$anti_out" --port "${PORT:-8000}" --workers "${WORKERS:-128}" --target "${PAIRS:-20000}"
+            --out "$anti_out" --port "${PORT:-8000}" ${WORKERS:+--workers "$WORKERS"} --target "${PAIRS:-20000}"
         ;;
     serve|serve8)
         if [[ ! -x .serve/bin/vllm ]]; then

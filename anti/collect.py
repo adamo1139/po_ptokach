@@ -2,7 +2,7 @@
 
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import islice
 import json
 from pathlib import Path
@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 
 from tqdm import tqdm
 
+PROBE_SIZE = 512
 DATA = "LiquidAI/antidoom-mix-v1.0"
 
 
@@ -102,11 +103,13 @@ def main():
     p.add_argument("model")
     p.add_argument("revision")
     p.add_argument("train_python")
-    p.add_argument("--workers", type=int, default=128)
+    p.add_argument("--workers", type=int)
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--target", type=int, default=20000)
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
+    if a.workers is None:
+        a.workers = PROBE_SIZE if a.mode == "probe" else 128
     if a.target < 32 or a.workers < 1:
         p.error("Need PAIRS >= 32 and WORKERS >= 1")
     if a.mode == "fit" and (a.out.exists() or Path(a.model).is_dir()):
@@ -128,16 +131,16 @@ def main():
         seed=3407
     )
     fit = a.mode == "fit"
-    stream = prompts(ds, tok, 512 if fit else 0)
+    stream = prompts(ds, tok, PROBE_SIZE if fit else 0)
     pairs = []
     counts = Counter()
-    target = a.target if fit else 512
+    target = a.target if fit else PROBE_SIZE
     with (
         ThreadPoolExecutor(a.workers) as pool,
         tqdm(total=target, unit="pairs" if fit else "prompts") as bar,
     ):
         while bar.n < target:
-            batch = list(islice(stream, min(256, target - bar.n) if not fit else 256))
+            batch = list(islice(stream, 256 if fit else target - bar.n))
             if not batch and fit and len(pairs) >= 32:
                 print(
                     f"Dataset exhausted. Collected {len(pairs)} of {target} requested pairs."
@@ -147,7 +150,7 @@ def main():
                 raise RuntimeError(
                     f"Dataset exhausted after {bar.n}/{target}. No training started."
                 )
-            pending = [
+            pending = {
                 pool.submit(
                     sample,
                     url,
@@ -155,10 +158,11 @@ def main():
                     x,
                     fit,
                     3407 + counts["prompts"] + i,
-                )
+                ): x
                 for i, x in enumerate(batch)
-            ]
-            for x, f in zip(batch, pending):
+            }
+            # Fit keeps deterministic pair order. Probe only needs aggregate counts.
+            for f in pending if fit else as_completed(pending):
                 ids, finish = f.result()
                 counts["prompts"] += 1
                 counts["length"] += int(finish == "length")
@@ -166,7 +170,7 @@ def main():
                 if pair:
                     counts["loops"] += 1
                     if fit:
-                        pairs.append(x + pair)
+                        pairs.append(pending[f] + pair)
                 if not fit or pair:
                     bar.update()
                 if bar.n >= target:
@@ -174,6 +178,7 @@ def main():
             bar.set_postfix(counts)
     report = dict(
         counts,
+        workers=a.workers,
         model=a.model,
         revision=a.revision,
         dataset=pin.read_text().strip(),
