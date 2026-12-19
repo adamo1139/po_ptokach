@@ -11,7 +11,7 @@ from unittest.mock import patch
 import numpy as np
 
 import prepare_continue as fresh
-from packed import CONTINUE_SEGMENTS, CONTINUE_EXPORTS, WORKERS, SYNC, schedule
+from packed import CONTINUE_SEGMENTS, CONTINUE_EXPORTS, WORKERS, schedule
 
 
 class ContinuationTest(unittest.TestCase):
@@ -49,10 +49,14 @@ class ContinuationTest(unittest.TestCase):
         self.assertEqual(max(limits), 32768)
         total = 0
         saves = []
+        from train import CONTINUE_SYNC
+
+        self.assertEqual(CONTINUE_SYNC, 64)
+        self.assertEqual(sum(n // CONTINUE_SYNC for _, n, _ in CONTINUE_SEGMENTS), 9)
         for step, _, batch in schedule(0, CONTINUE_SEGMENTS, 32768):
             total += sum(n for _, n in batch) * WORKERS
             if total in CONTINUE_EXPORTS:
-                self.assertEqual(step % SYNC, 0)
+                self.assertEqual(step % CONTINUE_SYNC, 0)
                 saves.append((step, total))
         self.assertEqual(saves, [(448, 400_000_000), (576, 500_000_000)])
 
@@ -60,9 +64,10 @@ class ContinuationTest(unittest.TestCase):
         import torch
         from test_model import tiny
         from muloco import Local
-        from train import learning_rate
+        from train import CONTINUE_WARMUP, DEFAULT_LR, learning_rate
 
-        self.assertEqual(learning_rate(64), learning_rate(576))
+        for step, ratio in [(20, 0.5), (40, 1.0), (576, 1.0)]:
+            self.assertEqual(learning_rate(step, DEFAULT_LR, CONTINUE_WARMUP), DEFAULT_LR * ratio)
         for size in (1, 4):
             model = tiny().bfloat16()
             opt = Local(model, batch_size=size, muon_weight_decay=0.0)

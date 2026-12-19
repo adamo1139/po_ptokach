@@ -39,6 +39,8 @@ TOTAL_STEPS = sum(steps for _, steps, _ in SEGMENTS)
 MEAN_BATCH_TOKENS = TOTAL_TOKENS / TOTAL_STEPS
 DEFAULT_LR = 1.8e-5 * math.sqrt(MEAN_BATCH_TOKENS / 12_600_000)
 WARMUP_STEPS = 64
+CONTINUE_WARMUP = 40
+CONTINUE_SYNC = 64
 MAX_GRAD_NORM = 3.0
 
 
@@ -48,13 +50,13 @@ def clip_gradients(model):
     )
 
 
-def learning_rate(step, target=DEFAULT_LR):
+def learning_rate(step, target=DEFAULT_LR, warmup_steps=WARMUP_STEPS):
     """Use the absolute, one-based local optimizer step across both stages."""
-    return target * min(step / WARMUP_STEPS, 1.0)
+    return target * min(step / warmup_steps, 1.0)
 
 
 def start_tracking(
-    rank, settings, resume=None, benchmark=0, context=CONTEXT, stages=STAGES
+    rank, settings, resume=None, benchmark=0, context=CONTEXT, stages=STAGES, sync_interval=SYNC
 ):
     if rank != 0:
         return None
@@ -71,7 +73,7 @@ def start_tracking(
             **settings,
             workers=WORKERS,
             context=context,
-            sync_interval=SYNC,
+            sync_interval=sync_interval,
             stages=stages,
             optimizer="MuLoCo",
             benchmark_steps=benchmark,
@@ -195,7 +197,7 @@ def main():
         "--benchmark",
         type=int,
         default=0,
-        help="Benchmark this many steps, syncing every 16 steps and at the end, no writes",
+        help="Benchmark this many steps, syncing on schedule and at the end, no writes",
     )
     for flag in ("compile", "liger", "fused-loss", "triton-conv", "fused-adam"):
         parser.add_argument(
@@ -241,6 +243,10 @@ def main():
     meta = data.meta
     model_id, model_revision = initial_checkpoint(meta, data.whole)
     segments = CONTINUE_SEGMENTS if data.whole else SEGMENTS
+    sync_interval = CONTINUE_SYNC if data.whole else SYNC
+    warmup = CONTINUE_WARMUP if data.whole else WARMUP_STEPS
+    if any(n % sync_interval for _, n, _ in segments):
+        raise ValueError("Each segment must end on a MuLoCo sync")
     exports = CONTINUE_EXPORTS if data.whole else EXPORTS
     if args.out is None:
         args.out = Path("runs/continue-500m" if data.whole else "runs/base-2b")
@@ -280,7 +286,7 @@ def main():
         keep_layers=args.keep_layers,
         user_weight=USER_WEIGHT,
         lr=args.lr,
-        warmup_steps=WARMUP_STEPS,
+        warmup_steps=warmup,
         lr_schedule="linear_warmup_then_constant",
         outer_lr=args.outer_lr,
         momentum=args.momentum,
@@ -318,7 +324,7 @@ def main():
     verify_packing(model)
     resume_settings = dict(
         settings,
-        sync=SYNC,
+        sync=sync_interval,
         segments=segments,
         context=data.context,
         clip=MAX_GRAD_NORM,
@@ -356,7 +362,8 @@ def main():
         args.resume,
         args.benchmark,
         context=data.context,
-        stages=tuple((n, steps // SYNC, w) for n, steps, w in segments),
+        sync_interval=sync_interval,
+        stages=tuple((n, steps // sync_interval, w) for n, steps, w in segments),
     )
     tokenizer = (
         AutoTokenizer.from_pretrained(model_id, revision=model_revision)
@@ -389,8 +396,8 @@ def main():
             total += backward(model, batch, count, args.chunk, loss_fn)
         local_attention += step_attention
         norm = clip_gradients(model)
-        lr = learning_rate(step, args.lr)
-        muon_lr = learning_rate(step, args.muon_lr)
+        lr = learning_rate(step, args.lr, warmup)
+        muon_lr = learning_rate(step, args.muon_lr, warmup)
         inner.step(muon_lr, adam_lr=lr)
         round_loss.add_(total.double(), alpha=count)
         metrics = {}
@@ -419,7 +426,7 @@ def main():
                 f"grad_norm_pre_clip={pre_clip:.4f} throughput {throughput:,.0f} tok/s {step_tflops:,.1f} TFLOP/s (est.)",
                 flush=True,
             )
-        if step % SYNC == 0 or step - start == trial:
+        if step % sync_interval == 0 or step - start == trial:
             dist.barrier()
             torch.cuda.synchronize()
             local = time.monotonic() - begin
