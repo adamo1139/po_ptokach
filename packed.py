@@ -28,7 +28,7 @@ REASONING_TAIL = 1024
 CONTINUE_SEGMENTS = tuple(
     (n // 4, steps // 4, CONTINUE_REASONING_WEIGHT) for n, steps, _ in SEGMENTS
 )
-CONTINUE_EXPORTS = {400_000_000: "400m", 450_000_000: "450m", 500_000_000: "final"}
+CONTINUE_EXPORTS = {400_000_000: "400m", 500_000_000: "final"}
 WHOLE = "whole_dialogs_32k_v1"
 
 

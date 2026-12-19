@@ -289,6 +289,7 @@ def main():
         settings.update(
             initial_model=model_id,
             initial_revision=model_revision,
+            muon_weight_decay=0.0,
             reasoning_tail_tokens=REASONING_TAIL,
             reasoning_tail_weight=1.0,
             answer_weight=1.0,
@@ -329,7 +330,12 @@ def main():
             f"Loaded rolling weights at step {start}, restarting with fresh optimizers",
             flush=True,
         )
-    inner = Local(model, batch_size=args.muon_batch, fused_adam=args.fused_adam)
+    inner = Local(
+        model,
+        batch_size=args.muon_batch,
+        fused_adam=args.fused_adam,
+        muon_weight_decay=settings.get("muon_weight_decay", 0.01),
+    )
     outer = Outer(inner, rank, WORKERS)
     if legacy:
         start = restore(args.resume, inner, outer, settings)

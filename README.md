@@ -65,7 +65,10 @@ and reasoning content has weight 0.3 except for the last 1,024 tokens of
 each assistant reasoning trace, which have weight 1.0. Shorter traces get
 full weight throughout. Answers, wrappers, system and tool tokens keep
 weight 1.0. The trainer applies these weights at read time using the existing
-loss types. Exports go to `runs/continue-500m` at 400M, 450M and 500M.
+loss types. After warmup the LR stays constant. Both optimizers use zero
+weight decay for continued SFT. Permanent exports go to `runs/continue-500m`
+at 400M (step 448) and 500M (step 576). The 450M pack boundary is unchanged.
+The rolling weights are refreshed every 100 steps and removed on completion.
 The reader rejects a pack that would split a conversation.
 
 ## Prepare data

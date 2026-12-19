@@ -11,7 +11,7 @@ def nesterov(snapshot, velocity, mean, lr, momentum):
     snapshot.add_(delta, alpha=-lr).add_(velocity, alpha=-lr * momentum)
 
 
-def batched_muon(params, grads, residuals, buffers, lr):
+def batched_muon(params, grads, residuals, buffers, lr, weight_decay=0.01):
     """Same Newton-Schulz polynomial as torch.optim.Muon, one norm per matrix."""
     torch._foreach_lerp_(buffers, grads, 1 - 0.95)
     g = torch.stack(torch._foreach_lerp(grads, buffers, 0.95))
@@ -27,7 +27,12 @@ def batched_muon(params, grads, residuals, buffers, lr):
         g = g.transpose(1, 2)
     adjusted = lr * 0.2 * max(rows, cols) ** 0.5
     for p, low, update in zip(params, residuals, g.unbind()):
-        x = p.float().add_(low).mul_(1 - lr * 0.01).add_(update, alpha=-adjusted)
+        x = (
+            p.float()
+            .add_(low)
+            .mul_(1 - lr * weight_decay)
+            .add_(update, alpha=-adjusted)
+        )
         p.copy_(x)
         low.copy_(x.sub_(p))
 
@@ -43,7 +48,8 @@ def projection_slices(name, shape):
 
 
 class Local:
-    def __init__(self, model, batch_size=1, fused_adam=False):
+    def __init__(self, model, batch_size=1, fused_adam=False, muon_weight_decay=0.01):
+        self.muon_weight_decay = muon_weight_decay
         excluded = {
             model.get_input_embeddings().weight,
             model.get_output_embeddings().weight,
@@ -88,7 +94,7 @@ class Local:
             lows = [self.low[i][rows] for i, rows in group]
             buffers = [self.momentum[i][rows] for i, rows in group]
             if len(group) > 1:
-                batched_muon(params, grads, lows, buffers, lr)
+                batched_muon(params, grads, lows, buffers, lr, self.muon_weight_decay)
             else:
                 x = params[0].float().add_(lows[0])
                 muon(
@@ -96,7 +102,7 @@ class Local:
                     grads,
                     buffers,
                     lr=lr,
-                    weight_decay=0.01,
+                    weight_decay=self.muon_weight_decay,
                     momentum=0.95,
                     nesterov=True,
                     ns_coefficients=(3.4445, -4.775, 2.0315),

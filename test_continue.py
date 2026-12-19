@@ -53,8 +53,26 @@ class ContinuationTest(unittest.TestCase):
             total += sum(n for _, n in batch) * WORKERS
             if total in CONTINUE_EXPORTS:
                 self.assertEqual(step % SYNC, 0)
-                saves.append(total)
-        self.assertEqual(saves, [400_000_000, 450_000_000, 500_000_000])
+                saves.append((step, total))
+        self.assertEqual(saves, [(448, 400_000_000), (576, 500_000_000)])
+
+    def test_no_decay(self):
+        import torch
+        from test_model import tiny
+        from muloco import Local
+        from train import learning_rate
+
+        self.assertEqual(learning_rate(64), learning_rate(576))
+        for size in (1, 4):
+            model = tiny().bfloat16()
+            opt = Local(model, batch_size=size, muon_weight_decay=0.0)
+            orig = [p.detach().clone() for p in model.parameters()]
+            for p in model.parameters():
+                p.grad = torch.zeros_like(p)
+            opt.step(0.1)
+            for before, after in zip(orig, model.parameters(), strict=True):
+                torch.testing.assert_close(before, after, rtol=0, atol=0)
+            self.assertTrue(all(not low.count_nonzero() for low in opt.low))
 
     def test_exact_packing(self):
         lengths = [4] * 40 + [6] * 40
