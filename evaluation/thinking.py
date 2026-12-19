@@ -94,9 +94,9 @@ def rescore_gpqa(run):
     rows, digest = gpqa_rows()
     if settings["task"] != "gpqa" or settings["dataset_sha256"] != digest:
         raise ValueError("GPQA dataset mismatch")
-    saved = [
-        json.loads(line) for line in (run / "answers.jsonl").read_text().splitlines()
-    ]
+    # Unicode line separators inside JSON strings are valid prompt text.
+    with (run / "answers.jsonl").open(encoding="utf-8") as records:
+        saved = [json.loads(line) for line in records]
     saved.sort(key=lambda r: r["index"])
     grades = []
     for i, (r, row) in enumerate(zip(saved, rows, strict=True)):
@@ -180,9 +180,8 @@ def main():
     tok = AutoTokenizer.from_pretrained(a.model, revision=a.revision)
     source = Path("google-research/instruction_following_eval/data/input_data.jsonl")
     if a.task == "ifeval":
-        rows = [
-            json.loads(line) for line in source.read_text().splitlines() if line.strip()
-        ]
+        with source.open(encoding="utf-8") as records:
+            rows = [json.loads(line) for line in records if line.strip()]
         if (
             len(set(r["prompt"] for r in rows)) != 541
             or sum(len(r["instruction_id_list"]) for r in rows) != 834

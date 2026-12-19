@@ -56,24 +56,29 @@ class ThinkingTest(unittest.TestCase):
             self.assertIsNone(gpqa_choice(answer, prompt))
 
     def test_rescore(self):
+        prompt = "Q\u2028part two\u2029part three\u0085end"
         with (
             TemporaryDirectory() as d,
             patch(
                 "evaluation.thinking.gpqa_rows",
-                return_value=([dict(prompt="Q", gold="B")], "hash"),
+                return_value=([dict(prompt=prompt, gold="B")], "hash"),
             ),
         ):
             run = Path(d)
             (run / "settings.json").write_text(
                 json.dumps(dict(task="gpqa", dataset_sha256="hash"))
             )
-            record = dict(index=0, prompt="Q", response="Answer: B")
-            (run / "answers.jsonl").write_text(json.dumps(record))
+            record = dict(index=0, prompt=prompt, response="Answer: B")
+            (run / "answers.jsonl").write_text(
+                json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
             report = rescore_gpqa(run)
             self.assertEqual(report["accuracy"], 1)
             self.assertEqual(report["strict_accuracy"], 0)
             record["prompt"] = "changed"
-            (run / "answers.jsonl").write_text(json.dumps(record))
+            (run / "answers.jsonl").write_text(
+                json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
             with self.assertRaises(ValueError):
                 rescore_gpqa(run)
 
