@@ -10,7 +10,13 @@ export XDG_CACHE_HOME=$root/.cache TMPDIR=$root/tmp VLLM_CACHE_ROOT=$root/.cache
 export CUDA_CACHE_PATH=$root/.cache/cuda TRITON_CACHE_DIR=$root/.cache/triton
 export TORCHINDUCTOR_CACHE_DIR=$root/.cache/inductor
 export OMP_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false
-export CUDA_VISIBLE_DEVICES=${GPU:-0}
+replicas=1
+if [[ ${1:-} == serve8 ]]; then
+    export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    replicas=8
+else
+    export CUDA_VISIBLE_DEVICES=${GPU:-0}
+fi
 unset VIRTUAL_ENV
 model=RockTheBoat/loopy-pica-1.7B-SFT
 train_python=$here/../.venv-train/bin/python
@@ -36,16 +42,23 @@ fi
 revision=$(cat model-revision)
 printf 'GPU %s | %s @ %s\n' "$CUDA_VISIBLE_DEVICES" "$model" "$revision"
 case "${1:-}" in
-    serve)
+    serve|serve8)
         if [[ ! -x .serve/bin/vllm ]]; then
             [[ -x .serve/bin/python ]] || uv venv --python 3.12 .serve
             source .serve/bin/activate
             uv pip install --only-binary=:all: 'vllm==0.34.0'
         fi
         source .serve/bin/activate
+        python - "$replicas" <<'PY'
+import sys
+import torch
+if torch.cuda.device_count() != int(sys.argv[1]):
+    raise SystemExit(f"Expected {sys.argv[1]} CUDA devices, saw {torch.cuda.device_count()}")
+PY
         exec vllm serve "$model" --revision "$revision" --tokenizer-revision "$revision" \
+          --data-parallel-size "$replicas" --tensor-parallel-size 1 --api-server-count 1 \
           --host 127.0.0.1 --port "${PORT:-8000}" --dtype bfloat16 \
-          --max-model-len 16384 --gpu-memory-utilization 0.80 --enforce-eager \
+          --generation-config vllm --max-model-len "${MAX_LEN:-16384}" --gpu-memory-utilization 0.80 --enforce-eager \
           --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder
         ;;
     pl|en)
@@ -94,5 +107,5 @@ PY
         printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$work/results/command.txt"
         python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$work/results/runner.log"
         ;;
-    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve|codesota|pl|en}" >&2; exit 2 ;;
+    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve8|serve|codesota|pl|en}" >&2; exit 2 ;;
 esac

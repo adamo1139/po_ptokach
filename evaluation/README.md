@@ -3,8 +3,24 @@
 Run from the trainer checkout. The launcher uses the existing training Python
 to check the Hub weight hash against the merge and pins the resolved revision
 in `$ROOT/eval/model-revision`. It defaults to the NVMe project directory.
-The serving and CodeSOTA environments are separate. Each command runs in
-the foreground on one GPU. Run in separate terminals to overlap them.
+## Chat and instruction following
+
+Run `bash evaluation/rigga.sh serve8` to dedicate GPUs 0–7 to a single
+OpenAI-compatible endpoint at `http://127.0.0.1:8000/v1`. Each GPU serves
+a full model replica. Send concurrent requests to exercise all eight.
+The default context limit is 16,384 tokens. Set `MAX_LEN` to change it.
+With the merged template, thinking defaults to enabled. Use the benchmark's
+specified `chat_template_kwargs.enable_thinking` and decoding parameters.
+Check both final content and truncation before scoring generated answers.
+
+Use [Wróbel SFT](https://huggingface.co/SlayerLab/Wrobel-1.7B-SFT) for
+instruction-tuned comparisons. Its evaluation settings still need verification.
+
+## Optional base-model retention checks
+
+Stop the eight-replica server before using those GPUs for other jobs.
+The serving and CodeSOTA environments are separate. The following commands
+use one GPU each and can run in separate terminals.
 
 ```bash
 GPU=0 bash evaluation/rigga.sh codesota
