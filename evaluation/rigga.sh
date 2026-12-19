@@ -61,6 +61,26 @@ PY
           --generation-config vllm --max-model-len "${MAX_LEN:-16384}" --gpu-memory-utilization 0.80 --enforce-eager \
           --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder
         ;;
+    ifeval|gpqa)
+        [[ -x .judge/bin/python ]] || uv venv --python 3.12 .judge
+        source .judge/bin/activate
+        uv pip install 'transformers==5.24.1' tqdm
+        if [[ $1 == ifeval ]]; then
+            if [[ ! -d google-research/.git ]]; then
+                git clone --depth 1 --filter=blob:none --sparse https://github.com/google-research/google-research.git
+            fi
+            git -C google-research sparse-checkout set instruction_following_eval
+            git -C google-research rev-parse HEAD | tee results/ifeval-revision
+            export PYTHONPATH=$work/google-research NLTK_DATA=$work/nltk_data
+            uv pip install absl-py langdetect nltk immutabledict
+            python -m nltk.downloader -d "$NLTK_DATA" punkt_tab
+            python -c 'from instruction_following_eval import evaluation_lib'
+        else
+            uv pip install datasets
+        fi
+        exec python -u "$here/thinking.py" "$1" "$model" "$revision" --port "${PORT:-8000}" \
+            --workers "${WORKERS:-128}" --limit "${MAX_TOKENS:-8192}"
+        ;;
     pl|en)
         # Independent check, not a result produced by the CodeSOTA runner.
         if [[ "$1" == en ]]; then
@@ -107,5 +127,5 @@ PY
         printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$work/results/command.txt"
         python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$work/results/runner.log"
         ;;
-    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve8|serve|codesota|pl|en}" >&2; exit 2 ;;
+    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve8|serve|ifeval|gpqa|codesota|pl|en}" >&2; exit 2 ;;
 esac

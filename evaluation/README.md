@@ -9,12 +9,33 @@ Run `bash evaluation/rigga.sh serve8` to dedicate GPUs 0–7 to a single
 OpenAI-compatible endpoint at `http://127.0.0.1:8000/v1`. Each GPU serves
 a full model replica. Send concurrent requests to exercise all eight.
 The default context limit is 16,384 tokens. Set `MAX_LEN` to change it.
-With the merged template, thinking defaults to enabled. Use the benchmark's
-specified `chat_template_kwargs.enable_thinking` and decoding parameters.
-Check both final content and truncation before scoring generated answers.
+Leave it running and use a second terminal in the trainer checkout.
 
-Use [Wróbel SFT](https://huggingface.co/SlayerLab/Wrobel-1.7B-SFT) for
-instruction-tuned comparisons. Its evaluation settings still need verification.
+```bash
+bash evaluation/rigga.sh ifeval
+bash evaluation/rigga.sh gpqa
+```
+
+Both runs require reasoning. The client renders the pinned template with
+`enable_thinking=True`, passes token IDs to /v1/completions, and scores only
+the stripped final answer following a nonempty, closed reasoning block.
+Missing answers count as failures. A truncated final answer is scored as
+returned. Check the truncation count before interpreting the results.
+The defaults are 128 concurrent requests, greedy decoding, repetition penalty
+1.05 and 8192 generated tokens including reasoning. Override `WORKERS` or
+`MAX_TOKENS` per run. Results go to `$ROOT/eval/results/*-thinking-*/`.
+
+[Wróbel SFT-v2](https://huggingface.co/SlayerLab/Wrobel-1.7B-SFT)
+reports 66.54% strict and 70.24% loose prompt accuracy, and 78.66% loose
+instruction accuracy. They disabled thinking for IFEval. We keep it enabled
+for Loopy Pica and use [Google's scorer](https://github.com/google-research/google-research/tree/master/instruction_following_eval)
+on all 541 prompts and 834 instructions. The generation limit is our choice.
+
+[GPQA Diamond](https://huggingface.co/datasets/Idavidrein/gpqa) requires
+dataset access for the current HF account. Wróbel reports 30.30% zero-shot.
+Their exact prompt and scoring procedure are unspecified. Our zero-shot run
+shuffles choices with seed 42 and expects a single final letter A–D with
+optional trailing period or closing parenthesis. Invalid answers count as errors.
 
 ## Optional base-model retention checks
 
@@ -42,20 +63,20 @@ uses explicit task IDs and checks the runner help for optional switches.
 If its environment predates LFM3 it installs Transformers 5.24.1 in the
 evaluation environment. Record this deviation when reporting results.
 
-| CodeSOTA ID | Metric | Wróbel 1.00B WSD |
+| CodeSOTA ID | Metric | Wróbel SFT-v2 |
 |---|---|---:|
-| multiblimp-pl | acc | 94.41% |
-| social-iqa | acc | 44.01% |
-| arc-challenge | acc_norm | 50.77% |
-| piqa | acc_norm | 71.87% |
-| arc-easy | acc | 78.58% |
-| medmcqa | acc | 41.79% |
-| mathqa | acc_norm | 40.74% |
-| hellaswag | acc_norm | 58.46% |
-| pubmedqa | acc | 65.40% |
-| wikitext-2 | byte_perplexity (lower is better) | 1.615 |
+| multiblimp-pl | acc | 94.35% |
+| social-iqa | acc | 44.37% |
+| arc-challenge | acc_norm | 51.45% |
+| piqa | acc_norm | 73.07% |
+| arc-easy | acc | 78.41% |
+| medmcqa | acc | 40.64% |
+| mathqa | acc_norm | 41.27% |
+| hellaswag | acc_norm | 58.45% |
+| pubmedqa | acc | 63.30% |
+| wikitext-2 | runner byte_perplexity, card bpb (verify units) | 1.640 |
 
-English BLiMP (Wróbel 80.51%) is listed as unimplemented in the published
+English BLiMP (Wróbel 81.69%) is listed as unimplemented in the published
 catalog. The independent `en` check scores all 67,000 pairs from nyu-mll/blimp.
 Use `GPU=3 bash evaluation/rigga.sh pl` for an independent Polish cross-check.
 Both compare summed sentence log probabilities from a single BOS with no
@@ -68,5 +89,5 @@ serves BF16 chat on localhost with a 16K context. Test it with:
 ```bash
 curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"RockTheBoat/loopy-pica-1.7B-SFT","messages":[{"role":"user","content":"Jak nazywa się stolica Polski?"}],"max_tokens":512,"temperature":0}'
+  -d '{"model":"RockTheBoat/loopy-pica-1.7B-SFT","messages":[{"role":"user","content":"Jak nazywa się stolica Polski?"}],"chat_template_kwargs":{"enable_thinking":true},"max_tokens":8192,"temperature":0}'
 ```
