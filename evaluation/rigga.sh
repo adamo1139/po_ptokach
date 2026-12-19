@@ -58,7 +58,7 @@ PY
         exec vllm serve "$model" --revision "$revision" --tokenizer-revision "$revision" \
           --data-parallel-size "$replicas" --tensor-parallel-size 1 --api-server-count 1 \
           --host 127.0.0.1 --port "${PORT:-8000}" --dtype bfloat16 \
-          --generation-config vllm --max-model-len "${MAX_LEN:-16384}" --gpu-memory-utilization 0.80 --enforce-eager \
+          --generation-config vllm --max-model-len "${MAX_LEN:-32768}" --gpu-memory-utilization 0.80 --enforce-eager \
           --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder
         ;;
     ifeval|gpqa)
@@ -79,7 +79,7 @@ PY
             uv pip install datasets
         fi
         exec python -u "$here/thinking.py" "$1" "$model" "$revision" --port "${PORT:-8000}" \
-            --workers "${WORKERS:-128}" --limit "${MAX_TOKENS:-8192}"
+            --workers "${WORKERS:-128}" --limit "${MAX_TOKENS:-24000}"
         ;;
     pl|en)
         # Independent check, not a result produced by the CodeSOTA runner.

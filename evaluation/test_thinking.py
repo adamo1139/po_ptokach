@@ -16,12 +16,13 @@ class ThinkingTest(unittest.TestCase):
             "evaluation.thinking.urlopen",
             return_value=io.BytesIO(json.dumps(response).encode()),
         ) as send:
-            result = generate("http://localhost/v1", "test", [124894, 1], 8192)
+            result = generate("http://localhost/v1", "test", [124894, 1], 24000)
             payload = json.loads(send.call_args.args[0].data)
             self.assertFalse(payload["add_special_tokens"])
             self.assertFalse(payload["skip_special_tokens"])
             self.assertEqual(payload["prompt"], [124894, 1])
             self.assertEqual(payload["temperature"], 0)
+            self.assertEqual(payload["max_tokens"], 24000)
             self.assertEqual(payload["repetition_penalty"], 1.05)
             return result
 

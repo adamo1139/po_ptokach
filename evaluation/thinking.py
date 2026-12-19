@@ -95,7 +95,7 @@ def main():
     parser.add_argument("revision")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--workers", type=int, default=128)
-    parser.add_argument("--limit", type=int, default=8192)
+    parser.add_argument("--limit", type=int, default=24000)
     a = parser.parse_args()
     url = f"http://127.0.0.1:{a.port}/v1"
     with urlopen(url + "/models", timeout=10) as response:

@@ -8,7 +8,7 @@ in `$ROOT/eval/model-revision`. It defaults to the NVMe project directory.
 Run `bash evaluation/rigga.sh serve8` to dedicate GPUs 0–7 to a single
 OpenAI-compatible endpoint at `http://127.0.0.1:8000/v1`. Each GPU serves
 a full model replica. Send concurrent requests to exercise all eight.
-The default context limit is 16,384 tokens. Set `MAX_LEN` to change it.
+The default context limit is 32,768 tokens. Set `MAX_LEN` to change it.
 Leave it running and use a second terminal in the trainer checkout.
 
 ```bash
@@ -22,7 +22,7 @@ the stripped final answer following a nonempty, closed reasoning block.
 Missing answers count as failures. A truncated final answer is scored as
 returned. Check the truncation count before interpreting the results.
 The defaults are 128 concurrent requests, greedy decoding, repetition penalty
-1.05 and 8192 generated tokens including reasoning. Override `WORKERS` or
+1.05 and 24,000 generated tokens including reasoning. Override `WORKERS` or
 `MAX_TOKENS` per run. Results go to `$ROOT/eval/results/*-thinking-*/`.
 
 [Wróbel SFT-v2](https://huggingface.co/SlayerLab/Wrobel-1.7B-SFT)
@@ -84,10 +84,10 @@ EOS or chat template. Ties count as errors. They use 16 sentences per batch.
 Results in `$ROOT/eval/results/independent-*.json` are separate from CodeSOTA.
 
 The optional [vLLM server](https://docs.liquid.ai/deployment/gpu-inference/vllm)
-serves BF16 chat on localhost with a 16K context. Test it with:
+serves BF16 chat on localhost with a 32K context. Test it with:
 
 ```bash
 curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"RockTheBoat/loopy-pica-1.7B-SFT","messages":[{"role":"user","content":"Jak nazywa się stolica Polski?"}],"chat_template_kwargs":{"enable_thinking":true},"max_tokens":8192,"temperature":0}'
+  -d '{"model":"RockTheBoat/loopy-pica-1.7B-SFT","messages":[{"role":"user","content":"Jak nazywa się stolica Polski?"}],"chat_template_kwargs":{"enable_thinking":true},"max_tokens":24000,"temperature":0}'
 ```
