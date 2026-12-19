@@ -138,7 +138,7 @@ class ResumeTest(unittest.TestCase):
     def test_resume(self):
         import tempfile
         from pathlib import Path
-        from train import learning_rate, save, restore, verify_packing
+        from train import learning_rate, restore, verify_packing
         from muloco import Local, Outer
 
         with tempfile.TemporaryDirectory() as init:
@@ -155,7 +155,19 @@ class ResumeTest(unittest.TestCase):
         outer.sync()
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
-            save(folder, model, local, outer, 64, {})
+            # Legacy format is read-only.
+            model.save_pretrained(folder / "model")
+            torch.save(
+                dict(
+                    step=64,
+                    settings={},
+                    inner=local.state_dict(),
+                    snapshot=outer.snapshot,
+                    velocity=outer.velocity,
+                    rng=None,
+                ),
+                folder / "rank-0.pt",
+            )
             loaded = Lfm3ForCausalLM.from_pretrained(
                 folder / "model", dtype=torch.bfloat16, attn_implementation="eager"
             )
@@ -180,6 +192,51 @@ class ResumeTest(unittest.TestCase):
                 sync.sync()
             for a, b in zip(outer.chunks(), resumed.chunks(), strict=True):
                 torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+class ExportTest(unittest.TestCase):
+    def test_weights_only(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+        from train import export_weights
+
+        model = tiny().bfloat16()
+        model.config.use_cache = False
+        tok = Mock()
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d) / "800m"
+            tok.save_pretrained.side_effect = OSError("disk full")
+            with self.assertRaises(OSError):
+                export_weights(folder, model, tok)
+            self.assertFalse(folder.exists())
+            self.assertFalse(model.config.use_cache)
+            tok.save_pretrained.side_effect = lambda path: (
+                Path(path) / "tokenizer.json"
+            ).touch()
+            export_weights(folder, model, tok)
+            self.assertFalse(model.config.use_cache)
+            self.assertTrue((folder / "tokenizer.json").exists())
+            self.assertFalse(list(folder.glob("*.pt")))
+            loaded = Lfm3ForCausalLM.from_pretrained(
+                folder, dtype=torch.bfloat16, attn_implementation="eager"
+            )
+            self.assertTrue(loaded.config.use_cache)
+            torch.testing.assert_close(model.state_dict(), loaded.state_dict())
+
+    def test_mfu(self):
+        from types import SimpleNamespace
+        from train import attention_flops, mfu_percent
+
+        cfg = SimpleNamespace(
+            layer_types=["conv", "full_attention", "sliding_attention"],
+            num_attention_heads=4,
+            head_dim=8,
+            sliding_window=2,
+        )
+        pos = torch.tensor([[0, 1, 2, 0, 1]])
+        self.assertEqual(attention_flops(cfg, pos), 12 * 4 * 8 * (9 + 8))
+        self.assertAlmostEqual(mfu_percent(320e12, 2, 80), 25.0)
 
 
 class TrackingTest(unittest.TestCase):

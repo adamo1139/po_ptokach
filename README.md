@@ -111,8 +111,7 @@ depthwise convolution, batched CMuon and fused AdamW. The fused loss projects
 each distinct loss-weight group separately with sum reduction. This preserves
 the denominator and avoids materializing the full sequence's logits.
 The convolution checks conversation IDs in both forward and backward.
-The standard parameter names are retained for export. Use the same kernel
-settings when resuming a checkpoint.
+The standard parameter names are retained for export.
 
 | Benchmark option | Effect |
 |---|---|
@@ -133,8 +132,6 @@ To test the Triton convolution on CPU, run
 
 ```bash
 torchrun --standalone --nproc-per-node=8 train.py --out runs/base
-# Resume after an interruption, using the last completed checkpoint
-torchrun --standalone --nproc-per-node=8 train.py --resume runs/base/step-768 --out runs/resumed
 ```
 
 ### CMuon inside MuLoCo
@@ -156,17 +153,16 @@ reduce-scatter FP32 weights, apply Nesterov to the difference between the
 previous shared snapshot and the worker mean, then all-gather new weights.
 Only the outer snapshot and velocity are sharded. Local optimizer states persist.
 The inner learning rate warms up linearly from 6.25e-7 on step 1 to 4e-5
-on step 64, then stays constant through step 1152. Syncs, checkpoint resumes
-and the stage transition preserve the schedule. Muon retains RMS-matched
-scaling. The outer LR is 0.7 and momentum is 0.6. Validate loss on
-the target machine. There is no automatic LR search or 12-hour cutoff.
+on step 64, then stays constant through step 1152. Syncs and the stage transition preserve the schedule. Muon retains RMS-matched
+scaling. The outer LR is 0.7 and momentum is 0.6. There is no validation loop, automatic LR search or 12-hour cutoff.
 
 | Stage | Targets | Local steps | Sync rounds | Packs per step per GPU | Reasoning weight | User weight |
 |---|---:|---:|---:|---:|---:|---:|
 | 1 | 700,000,000 | 768 | 12 | 6–7 | 1 | 0.2 |
 | 2 | 300,000,000 | 384 | 6 | 5–6 | 0.05 | 0.2 |
 
-Each pack has 16,384 targets except for one short tail per worker per stage.
+Each pack has 16,384 targets except for one short tail per worker at 700M,
+800M, 900M and 1B. Stage 2 has three equal 100M segments of two rounds each.
 At seven packs the machine consumes 917,504 tokens per update. Each independent
 worker uses 114,688 of those. The scheduler varies accumulation to finish both
 stages on full sync boundaries. Sum weighted cross-entropy and divide by the number
@@ -181,11 +177,22 @@ Convolution branches reset history at each conversation. Startup checks
 that changing the first conversation leaves the next hidden states unchanged.
 Activation checkpointing and fused output projection limit memory.
 
-Resume checkpoints contain all eight local states and the shared model. Expect
-roughly 90 GB per checkpoint, every six rounds by default, with no pruning.
-Reserve at least 320 GB on the training host. Only directories with a
-`complete` marker can be resumed. Use a fresh output directory for each resume.
-The final weights and tokenizer stay local under `final/`.
+## Permanent exports
+
+Rank zero publishes three Hugging Face directories after synchronization.
+Each includes BF16 weights, config and tokenizer. Allow about 10 GB total.
+
+| Global targets | Step | Round | Directory under --out |
+|---:|---:|---:|---|
+| 800,000,000 | 896 | 14 | `800m/` |
+| 900,000,000 | 1024 | 16 | `900m/` |
+| 1,000,000,000 | 1152 | 18 | `final/` |
+
+There are no rolling saves, optimizer files, RNG snapshots or duplicate final
+exports. An interruption before 800M leaves no checkpoint. These exports
+cannot resume MuLoCo exactly. The legacy `--resume` reader only supports old
+full-state checkpoints through step 768 with matching settings and a fresh
+output directory. Benchmarks never save.
 
 ## Weights & Biases
 
@@ -195,6 +202,11 @@ Rank zero logs one run to `loopy pica` under the default account or
 zero loss and gradient norm, LR, user and reasoning weights and aggregate token counts.
 At each outer update, `round/loss` is the weighted loss summed across all
 workers divided by the round's total target count. Throughput includes outer
-synchronization and excludes checkpoint writes. Resume reads `wandb_id` from
-the checkpoint to continue the online run. Use `WANDB_MODE=offline` to queue
+synchronization and excludes checkpoint writes. The estimated `round/mfu_pct` uses
+six FLOPs per unique parameter per target plus forward and backward attention
+matrix products counted from packed causal positions and sliding windows.
+The denominator uses elapsed round time and eight GPUs at 80 dense BF16
+TFLOP/s each (RTX 3090 Ti). Override the per-card peak with `--peak-tflops`.
+Compilation, recomputation and optimizer time count toward elapsed time.
+Use `WANDB_MODE=offline` to queue
 logs on disk when the training host lacks network access.

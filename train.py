@@ -5,13 +5,24 @@ import json
 import os
 from pathlib import Path
 import time
+import math
+from tempfile import TemporaryDirectory
 
 import torch
 import torch.distributed as dist
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from muloco import Local, Outer
 from network import backward, forward, configure_model, fused_loss
-from packed import USER_WEIGHT, CONTEXT, Packed, WORKERS, SYNC, STAGES, schedule
+from packed import (
+    USER_WEIGHT,
+    CONTEXT,
+    Packed,
+    WORKERS,
+    SYNC,
+    STAGES,
+    EXPORTS,
+    schedule,
+)
 from prepare import FILTER, MODEL
 
 DEFAULT_LR = 4e-5
@@ -47,31 +58,33 @@ def start_tracking(rank, settings, resume=None, benchmark=0):
     )
 
 
-def save(folder, model, inner, outer, step, settings, run=None):
-    folder.mkdir(exist_ok=True, parents=True)
-    if outer.rank == 0:
-        model.save_pretrained(folder / "model")
-        if run is not None and run.id:
-            (folder / "wandb_id").write_text(run.id)
-    tmp = folder / f"rank-{outer.rank}.tmp"
-    torch.save(
-        dict(
-            step=step,
-            settings=settings,
-            inner=inner.state_dict(),
-            snapshot=outer.snapshot,
-            velocity=outer.velocity,
-            rng=torch.cuda.get_rng_state() if model.device.type == "cuda" else None,
-        ),
-        tmp,
-    )
-    tmp.replace(tmp.with_suffix(".pt"))
-    if outer.world > 1:
-        dist.barrier()
-    if outer.rank == 0:
-        (folder / "complete").touch()
-    if outer.world > 1:
-        dist.barrier()
+def export_weights(folder, model, tokenizer):
+    """Publish a complete HF directory in one rename on the same filesystem."""
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=folder.parent, prefix=f".{folder.name}-") as tmp:
+        previous = model.config.use_cache
+        try:
+            model.config.use_cache = True
+            model.save_pretrained(tmp)
+            tokenizer.save_pretrained(tmp)
+        finally:
+            model.config.use_cache = previous
+        Path(tmp).rename(folder)
+
+
+def attention_flops(config, positions):
+    """QK and AV each cost 2 FLOPs per channel and pair, backward costs twice forward."""
+    lengths = positions + 1
+    full = config.layer_types.count("full_attention")
+    sliding = config.layer_types.count("sliding_attention")
+    pairs = full * lengths.sum().item()
+    if sliding:
+        pairs += sliding * lengths.clamp_max(config.sliding_window).sum().item()
+    return 12 * config.num_attention_heads * config.head_dim * pairs
+
+
+def mfu_percent(flops, seconds, peak_tflops):
+    return 100 * flops / (seconds * WORKERS * peak_tflops * 1e12)
 
 
 def restore(folder, inner, outer, settings):
@@ -111,7 +124,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--out", type=Path, default=Path("runs/base"))
-    parser.add_argument("--resume", type=Path)
+    parser.add_argument(
+        "--resume", type=Path, help="Legacy full-state checkpoint through step 768 only"
+    )
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--outer-lr", type=float, default=0.7)
     parser.add_argument("--momentum", type=float, default=0.6)
@@ -143,10 +158,17 @@ def main():
         help="Last N layers to retain without activation checkpointing",
     )
     parser.add_argument("--chunk", type=int, default=512)
-    parser.add_argument("--save-rounds", type=int, default=6)
+    parser.add_argument(
+        "--peak-tflops",
+        type=float,
+        default=80.0,
+        help="Dense BF16 peak per GPU (default RTX 3090 Ti)",
+    )
     args = parser.parse_args()
-    if min(args.chunk, args.save_rounds, args.muon_batch) < 1 or args.keep_layers < 0:
-        parser.error("Invalid chunk, save interval, Muon batch or retained layer count")
+    if min(args.chunk, args.muon_batch) < 1 or args.keep_layers < 0:
+        parser.error("Invalid chunk, Muon batch or retained layer count")
+    if not math.isfinite(args.peak_tflops) or args.peak_tflops <= 0:
+        parser.error("--peak-tflops must be finite and positive")
     if args.cuda_graphs and not args.compile:
         parser.error("--cuda-graphs requires --compile")
     if args.cudnn_benchmark and args.triton_conv:
@@ -171,7 +193,7 @@ def main():
         )
     if args.resume and not (args.resume / "complete").exists():
         raise ValueError("Incomplete checkpoint")
-    if not args.benchmark and not args.resume and args.out.exists():
+    if not args.benchmark and args.out.exists():
         raise FileExistsError(args.out)
     settings = dict(
         meta=meta,
@@ -214,8 +236,24 @@ def main():
     inner = Local(model, batch_size=args.muon_batch, fused_adam=args.fused_adam)
     outer = Outer(inner, rank, WORKERS)
     start = restore(args.resume, inner, outer, settings) if args.resume else 0
+    if start > 12 * SYNC:
+        raise ValueError(
+            "Legacy checkpoints after step 768 use incompatible packing boundaries"
+        )
     steps = sum(r for _, r, _ in STAGES) * SYNC
-    run = start_tracking(rank, settings, args.resume, args.benchmark)
+    params = sum(p.numel() for p in model.parameters())
+    run = start_tracking(
+        rank,
+        dict(settings, peak_tflops=args.peak_tflops, parameters=params),
+        args.resume,
+        args.benchmark,
+    )
+    tokenizer = (
+        AutoTokenizer.from_pretrained(MODEL, revision=meta["model_revision"])
+        if rank == 0 and not args.benchmark
+        else None
+    )
+    local_attention = 0
     round_loss = torch.zeros((), device="cuda", dtype=torch.float64)
     tokens_seen = 0
     if outer.world > 1:
@@ -234,9 +272,9 @@ def main():
         for offset, n in blocks:
             if args.cuda_graphs:
                 torch.compiler.cudagraph_mark_step_begin()
-            total += backward(
-                model, data.block(offset, n, weight), count, args.chunk, loss_fn
-            )
+            batch = data.block(offset, n, weight)
+            local_attention += attention_flops(model.config, batch["position_ids"])
+            total += backward(model, batch, count, args.chunk, loss_fn)
         norm = torch.nn.utils.clip_grad_norm_(
             model.parameters(), 1.0, error_if_nonfinite=True
         )
@@ -268,16 +306,20 @@ def main():
             elapsed = time.monotonic() - begin
             peak = torch.tensor(torch.cuda.max_memory_allocated(), device="cuda")
             dist.reduce(peak, dst=0, op=dist.ReduceOp.MAX)
-            dist.reduce(round_loss, dst=0)
+            stats = torch.stack((round_loss, round_loss.new_tensor(local_attention)))
+            dist.reduce(stats, dst=0)
             if rank == 0:
+                loss_sum, attention = stats.tolist()
+                flops = 6 * params * consumed + attention
                 summary = dict(
+                    mfu_pct=mfu_percent(flops, elapsed, args.peak_tflops),
                     local_seconds=local,
                     sync_seconds=elapsed - local,
                     tokens=consumed,
                     tokens_s=consumed / elapsed,
                     max_peak_GiB=peak.item() / 2**30,
                     rank0_peak_GiB=torch.cuda.max_memory_allocated() / 2**30,
-                    loss=round_loss.item() / consumed,
+                    loss=loss_sum / consumed,
                 )
                 print(json.dumps(dict(step=step, **summary)), flush=True)
                 metrics.update({f"round/{k}": v for k, v in summary.items()})
@@ -285,22 +327,20 @@ def main():
             round_loss.zero_()
             if trial and step - start >= trial:
                 break
-            if not trial and step // SYNC % args.save_rounds == 0:
-                save(
-                    args.out / f"step-{step}", model, inner, outer, step, settings, run
-                )
+            if not trial and tokens_seen in EXPORTS:
+                if rank == 0:
+                    folder = args.out / EXPORTS[tokens_seen]
+                    export_weights(folder, model, tokenizer)
+                    print(f"Saved {tokens_seen:,} targets to {folder}", flush=True)
+                dist.barrier(device_ids=[torch.cuda.current_device()])
+                torch.cuda.synchronize()
+            local_attention = 0
             begin = time.monotonic()
             consumed = 0
         elif run is not None:
             run.log(metrics, step=step)
     if run is not None:
         run.finish()
-    if not trial and rank == 0:
-        model.config.use_cache = True
-        model.save_pretrained(args.out / "final")
-        AutoTokenizer.from_pretrained(
-            MODEL, revision=meta["model_revision"]
-        ).save_pretrained(args.out / "final")
     dist.destroy_process_group()
 
 

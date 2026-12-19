@@ -196,7 +196,9 @@ class DataTest(unittest.TestCase):
         self.assertAlmostEqual(rounds * (64 * limit + 2), 43200)
 
     def test_schedule(self):
-        from packed import schedule
+        from packed import schedule, EXPORTS, SYNC
+
+        saves = {}
 
         cursor = 0
         for updates in zip(*(schedule(rank) for rank in range(8)), strict=True):
@@ -207,10 +209,20 @@ class DataTest(unittest.TestCase):
                     self.assertEqual(cursor, start)
                     self.assertEqual(weight, 1 if cursor < 700_000_000 else 0.05)
                     cursor += n
+            if step % SYNC == 0 and cursor in EXPORTS:
+                saves[step] = (cursor, EXPORTS[cursor])
             if step == 768:
                 self.assertEqual(cursor, 700_000_000)
         self.assertEqual(cursor, 10**9)
         self.assertEqual(step, 18 * 64)
+        self.assertEqual(
+            saves,
+            {
+                896: (800_000_000, "800m"),
+                1024: (900_000_000, "900m"),
+                1152: (1_000_000_000, "final"),
+            },
+        )
 
     def test_packed(self):
         from packed import Packed

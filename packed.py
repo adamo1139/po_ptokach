@@ -10,7 +10,9 @@ CONTEXT = 16384
 WORKERS = 8
 SYNC = 64
 USER_WEIGHT = 0.2
-STAGES = ((700_000_000, 12, 1.0), (300_000_000, 6, 0.05))
+# Separate tails align exact token milestones with full outer updates.
+STAGES = ((700_000_000, 12, 1.0),) + ((100_000_000, 2, 0.05),) * 3
+EXPORTS = {800_000_000: "800m", 900_000_000: "900m", 1_000_000_000: "final"}
 
 
 def schedule(rank):
