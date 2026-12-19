@@ -21,6 +21,32 @@ START, END = "\ue000TRACE_START\ue000", "\ue000TRACE_END\ue000"
 FILTER = "reasoning_every_assistant_v1"
 
 
+def normalize_calls(calls):
+    """LFM3 expects argument objects in both nested and flat tool calls."""
+    if not isinstance(calls, list):
+        return None
+    result = []
+    for call in calls:
+        if not isinstance(call, dict):
+            return None
+        fn = call.get("function", call)
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+            return None
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args.strip() or "{}")
+            except json.JSONDecodeError:
+                return None
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return None
+        fn = dict(fn, arguments=args)
+        result.append(dict(call, function=fn) if "function" in call else fn)
+    return result
+
+
 def marked_messages(row):
     """Reject the entire dialog if any assistant turn lacks a trace."""
     messages = []
@@ -38,6 +64,10 @@ def marked_messages(row):
                 if not sep or not trace.strip():
                     return None
                 msg["content"] = body
+            if msg.get("tool_calls"):
+                msg["tool_calls"] = normalize_calls(msg["tool_calls"])
+                if msg["tool_calls"] is None:
+                    return None
             msg["reasoning_content"] = START + trace + END
         messages.append(msg)
     return messages if assistants else None

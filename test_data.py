@@ -29,6 +29,32 @@ class DataTest(unittest.TestCase):
             ]
         }
 
+    def test_tool_calls(self):
+        args = {"city": "Łódź", "options": {"days": [1, 2]}}
+        raw = json.dumps(args)
+        calls = [
+            {"id": "a", "function": {"name": "weather", "arguments": raw}},
+            {"name": "flat", "arguments": raw},
+            {"name": "parsed", "arguments": args},
+        ]
+        self.row["conversations"][1]["tool_calls"] = calls
+        normalized = marked_messages(self.row)[1]["tool_calls"]
+        self.assertEqual(
+            normalized[0],
+            {"id": "a", "function": {"name": "weather", "arguments": args}},
+        )
+        self.assertEqual(normalized[1]["arguments"], args)
+        self.assertEqual(normalized[2], calls[2])
+        self.assertEqual(calls[0]["function"]["arguments"], raw)
+        for empty in ("", "  ", "null", None, "{}"):
+            calls[1]["arguments"] = empty
+            self.assertEqual(
+                marked_messages(self.row)[1]["tool_calls"][1]["arguments"], {}
+            )
+        for bad in ("{bad json", "[]", 123, False):
+            calls[1]["arguments"] = bad
+            self.assertIsNone(marked_messages(self.row))
+
     def test_mask(self):
         ids, mask = encode(self.tok, self.row)
         self.assertEqual(mask[ids == 1].tolist(), [0, 1, 0, 1])

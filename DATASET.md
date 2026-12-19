@@ -15,6 +15,8 @@ For noncommercial use. The original authors do not endorse this transformation.
 Each source conversation has at least one assistant reply. Every assistant
 reply contains nonempty reasoning, either in `reasoning_content` or in a
 leading `<think>...</think>` block. Mixed conversations are excluded.
+JSON-encoded tool arguments are decoded into objects for the LFM3 template.
+Malformed tool arguments exclude the whole conversation.
 
 Raw JSON shards were visited in a seeded random order until the token budget
 was reached. The shard list is in the manifest. Topic frequencies may reflect
