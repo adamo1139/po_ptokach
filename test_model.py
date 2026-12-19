@@ -165,6 +165,59 @@ class ResumeTest(unittest.TestCase):
             self.assertAlmostEqual(rate, step * target / 64, places=14)
         self.assertTrue(all(rate == rates[63] for rate in rates[63:]))
 
+    def test_recovery_average(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        import recovery
+
+        model = torch.nn.Linear(8, 4).bfloat16()
+        model.weight.data.fill_(2)
+        model.bias.data.fill_(6)
+        # Simulate a second worker whose parameters are all 4.
+        with patch("recovery.dist.reduce", side_effect=lambda x, dst: x.add_(4)):
+            saved = recovery.averaged_weights(model, SimpleNamespace(rank=0, world=2))
+        self.assertTrue((saved["weight"] == 3).all())
+        self.assertTrue((saved["bias"] == 5).all())
+        self.assertTrue((model.weight == 2).all())
+        self.assertTrue((model.bias == 6).all())
+
+    def test_rolling_weights(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from muloco import Local, Outer
+        import recovery
+
+        self.assertEqual(
+            [s for s in range(2305) if recovery.due(s, 0)], list(range(100, 2301, 100))
+        )
+        self.assertFalse(recovery.due(100, 100))
+        model = tiny().bfloat16()
+        inner = Local(model)
+        outer = Outer(inner, 0, 1)
+        backward(model, sample(), 7)
+        inner.step(4e-5)
+        first = {k: v.clone() for k, v in model.named_parameters()}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / recovery.FILENAME
+            run = SimpleNamespace(id="abc")
+            recovery.save(path, model, outer, 100, {}, run)
+            self.assertEqual(recovery.metadata(path)["wandb_id"], "abc")
+            with patch("recovery.save_file", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    recovery.save(path, model, outer, 200, {}, run)
+            loaded = tiny().bfloat16()
+            self.assertEqual(recovery.load(path, loaded, {}), 100)
+            torch.testing.assert_close(
+                dict(loaded.named_parameters()), first, atol=0, rtol=0
+            )
+            with self.assertRaises(ValueError):
+                recovery.load(path, loaded, {"other": True})
+            recovery.save(path, model, outer, 2200, {}, run)
+            self.assertEqual(recovery.load(path, loaded, {}), 2200)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_resume(self):
         import tempfile
         from pathlib import Path

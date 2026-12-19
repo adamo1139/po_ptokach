@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import torch
 import torch.distributed as dist
 from transformers import AutoModelForCausalLM, AutoTokenizer
+import recovery
 from muloco import Local, Outer
 from network import backward, forward, configure_model, fused_loss
 from packed import (
@@ -54,6 +55,8 @@ def start_tracking(rank, settings, resume=None, benchmark=0):
 
     prior = resume / "wandb_id" if resume and not benchmark else None
     run_id = prior.read_text().strip() if prior and prior.exists() else None
+    if resume and not benchmark and resume.is_file():
+        run_id = recovery.metadata(resume).get("wandb_id") or None
     return wandb.init(
         project="loopy pica",
         job_type="benchmark" if benchmark else "train",
@@ -147,7 +150,7 @@ def main():
     parser.add_argument(
         "--resume",
         type=Path,
-        help="Full-state checkpoint with matching dataset and settings only",
+        help="Rolling recovery.safetensors (fresh optimizer state) or legacy full checkpoint",
     )
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument(
@@ -219,9 +222,16 @@ def main():
         raise ValueError(
             "Expected 2B LFM3 Base targets with reasoning on every assistant turn"
         )
-    if args.resume and not (args.resume / "complete").exists():
+    rolling = args.resume is not None and args.resume.is_file()
+    legacy = args.resume is not None and not rolling
+    recovery_path = args.out / recovery.FILENAME
+    if legacy and not (args.resume / "complete").exists():
         raise ValueError("Incomplete checkpoint")
-    if not args.benchmark and args.out.exists():
+    if (
+        not args.benchmark
+        and args.out.exists()
+        and not (rolling and args.resume.resolve() == recovery_path.resolve())
+    ):
         raise FileExistsError(args.out)
     settings = dict(
         meta=meta,
@@ -247,8 +257,8 @@ def main():
         settings["muon_base_lr"] = args.muon_lr
     torch.manual_seed(42 + rank)
     model = AutoModelForCausalLM.from_pretrained(
-        args.resume / "model" if args.resume else MODEL,
-        revision=None if args.resume else meta["model_revision"],
+        args.resume / "model" if legacy else MODEL,
+        revision=None if legacy else meta["model_revision"],
         dtype=torch.bfloat16,
         attn_implementation="flash_attention_2",
     ).cuda()
@@ -263,10 +273,25 @@ def main():
     )
     loss_fn = fused_loss() if args.fused_loss else None
     verify_packing(model)
+    resume_settings = dict(
+        settings,
+        sync=SYNC,
+        segments=SEGMENTS,
+        context=CONTEXT,
+        clip=MAX_GRAD_NORM,
+        chunk=args.chunk,
+    )
+    start = recovery.load(args.resume, model, resume_settings) if rolling else 0
+    if rolling and rank == 0:
+        print(
+            f"Loaded rolling weights at step {start}, restarting with fresh optimizers",
+            flush=True,
+        )
     inner = Local(model, batch_size=args.muon_batch, fused_adam=args.fused_adam)
     outer = Outer(inner, rank, WORKERS)
-    start = restore(args.resume, inner, outer, settings) if args.resume else 0
-    if start > SEGMENTS[0][1]:
+    if legacy:
+        start = restore(args.resume, inner, outer, settings)
+    if legacy and start > SEGMENTS[0][1]:
         raise ValueError(
             "Legacy checkpoints after the first stage use incompatible packing boundaries"
         )
@@ -377,8 +402,11 @@ def main():
             if not trial and tokens_seen in EXPORTS:
                 if rank == 0:
                     folder = args.out / EXPORTS[tokens_seen]
-                    export_weights(folder, model, tokenizer)
-                    print(f"Saved {tokens_seen:,} targets to {folder}", flush=True)
+                    if rolling and folder.exists():
+                        print(f"Keeping published export {folder}", flush=True)
+                    else:
+                        export_weights(folder, model, tokenizer)
+                        print(f"Saved {tokens_seen:,} targets to {folder}", flush=True)
                 dist.barrier(device_ids=[torch.cuda.current_device()])
                 torch.cuda.synchronize()
             local_attention = 0
@@ -386,8 +414,14 @@ def main():
             consumed = 0
         elif run is not None:
             run.log(metrics, step=step)
+        if recovery.due(step, trial):
+            save_begin = time.monotonic()
+            recovery.save(recovery_path, model, outer, step, resume_settings, run)
+            begin += time.monotonic() - save_begin
     if run is not None:
         run.finish()
+    if not trial and rank == 0:
+        recovery_path.unlink(missing_ok=True)
     dist.destroy_process_group()
 
 

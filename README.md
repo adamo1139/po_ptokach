@@ -200,9 +200,26 @@ Each includes BF16 weights, config and tokenizer. Allow about 10 GB total.
 | 1,800,000,000 | 2048 | 128 | `1800m/` |
 | 2,000,000,000 | 2304 | 144 | `final/` |
 
-There are no rolling saves, optimizer files, RNG snapshots or duplicate final
-exports. An interruption before 1.6B leaves no checkpoint. These exports
-cannot resume MuLoCo exactly. Old 1B full-state checkpoints are incompatible with this dataset. Benchmarks never save.
+## Rolling weights
+
+Every 100 steps from 100 through 2300, the trainer averages the eight local
+weights in FP32 and atomically replaces `runs/base-2b/recovery.safetensors`.
+This separate reduction leaves training weights, momentum and the regular
+16-step sync schedule unchanged. The file contains BF16 parameters plus
+step, settings and W&B ID metadata. It takes about 3.22 GiB or 6.44 GiB
+during replacement. Allow about 17 GiB total including permanent exports.
+Successful completion removes the rolling file. Benchmarks never write it.
+
+To restart after an interruption with the same arguments, append:
+
+```bash
+torchrun --standalone --nproc-per-node=8 train.py --resume runs/base-2b/recovery.safetensors
+```
+
+The trainer uses the pinned base model, loads the saved weights and starts
+at the next step with the original data position and LR schedule. Local
+optimizers and outer Nesterov history start fresh. The worker differences
+and RNG state are lost. Any already published milestone exports are kept.
 
 ## Weights & Biases
 
