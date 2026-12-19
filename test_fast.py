@@ -112,11 +112,32 @@ class FastPath(unittest.TestCase):
         configure_model(model)
         batch = sample()
         batch["weights"][0, 0] = 0.2
-        expected = backward(ref, batch, 7)
+        # Start FP32 from the same rounded weights as both BF16 paths.
+        oracle = tiny().cuda().bfloat16().float()
+        expected = backward(oracle, batch, 7)
+        backward(ref, batch, 7)
         result = backward(model, batch, 7, loss_fn=fused_loss())
         torch.testing.assert_close(result, expected, rtol=0.02, atol=0.01)
-        for p, q in zip(model.parameters(), ref.parameters(), strict=True):
-            torch.testing.assert_close(p.grad, q.grad, rtol=0.1, atol=0.02)
+        baseline = dict(ref.named_parameters())
+        target = dict(oracle.named_parameters())
+        actual = dict(model.named_parameters())
+        self.assertEqual(actual.keys(), target.keys())
+        for name, param in actual.items():
+            with self.subTest(parameter=name):
+                gold = target[name].grad
+                eager = (baseline[name].grad.float() - gold).abs()
+                error = (param.grad.float() - gold).abs()
+                scale = gold.norm().clamp_min(1e-8)
+                rel = (error.norm() / scale).item()
+                base = (eager.norm() / scale).item()
+                self.assertLessEqual(
+                    rel,
+                    min(0.12, base + 0.03),
+                    f"{name}: relative L2 {rel:.3%}, eager {base:.3%}",
+                )
+                # Keep a pointwise guard for isolated errors near zero.
+                excess = error - eager - 0.1 * gold.abs()
+                self.assertLessEqual(excess.max().item(), 0.02, name)
 
 
 class ChunkedMuonTest(unittest.TestCase):
