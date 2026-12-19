@@ -96,8 +96,30 @@ class DataTest(unittest.TestCase):
             ]
         }
         tool["conversations"][0]["content"] = "\n\nCalculate 3+7."
-        rows = [self.row, tool] * 20
-        expected = [encode(tok, row) for row in rows[:2]]
+        schema = {
+            "name": "add",
+            "description": "add two numbers",
+            "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}},
+        }
+        tool["conversations"][0]["tools"] = [{"type": "function", "function": schema}]
+        system = {
+            "conversations": [
+                {
+                    "role": "system",
+                    "content": "instructions",
+                    "tools": [{"name": "subtract"}],
+                },
+                *self.row["conversations"],
+            ]
+        }
+        for dialog, fn in [(tool, schema), (system, {"name": "subtract"})]:
+            ids, mask = next(encode_batch(tok, engine, [marked_messages(dialog)]))
+            (a,) = np.flatnonzero(ids == engine.token_to_id("<tools>"))
+            (b,) = np.flatnonzero(ids == engine.token_to_id("</tools>"))
+            self.assertEqual(json.loads(tok.decode(ids[a + 1 : b].tolist())), fn)
+            self.assertFalse(mask[a : b + 1].any())
+        rows = [self.row, tool, system] * 20
+        expected = [encode(tok, row) for row in rows[:3]]
         actual = encode_batch(tok, engine, [marked_messages(row) for row in rows])
         for (x, m), (ids, mask) in zip(expected * 20, actual, strict=True):
             np.testing.assert_array_equal(x, ids)

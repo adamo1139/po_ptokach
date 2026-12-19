@@ -19,6 +19,8 @@ reply contains nonempty reasoning, either in `reasoning_content` or in a
 leading `<think>...</think>` block. Mixed conversations are excluded.
 JSON-encoded tool arguments are decoded into objects for the LFM3 template.
 Malformed tool arguments exclude the whole conversation.
+Tool lists on the initial system or user turn are rendered using LFM3's
+native `<tools>` block. Source calls can reference undeclared functions.
 
 Raw JSON shards were visited in a seeded random order until the token budget
 was reached. The shard list is in the manifest. Topic frequencies may reflect

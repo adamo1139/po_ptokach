@@ -25,7 +25,7 @@ from packed import (
     EXPORTS,
     schedule,
 )
-from prepare import FILTER, MODEL
+from prepare import FILTER, MODEL, TOOL_FORMAT
 
 # LFM3 technical report, Table 9, first text SFT phase (AdamW).
 # SEGMENTS counts global tokens per segment, independent of outer sync frequency.
@@ -142,7 +142,7 @@ def verify_packing(model):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", type=Path, default=Path("data/2b"))
+    parser.add_argument("--data", type=Path, default=Path("data/2b-tools"))
     parser.add_argument("--out", type=Path, default=Path("runs/base-2b"))
     parser.add_argument(
         "--resume",
@@ -205,6 +205,10 @@ def main():
         raise ValueError("Requires eight GPUs")
     data = Packed(args.data)
     meta = data.meta
+    if meta.get("tool_format") != TOOL_FORMAT:
+        raise ValueError(
+            "Missing LFM3 tool schemas. Rebuild with the current prepare.py."
+        )
     if (
         meta.get("conversation_filter") != FILTER
         or meta["model"] != MODEL

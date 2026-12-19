@@ -24,6 +24,7 @@ START, END = "\ue000TRACE_START\ue000", "\ue000TRACE_END\ue000"
 USER_START, USER_END = "\ue000USER_START\ue000", "\ue000USER_END\ue000"
 MARKERS = re.compile(f"({START}|{END}|{USER_START}|{USER_END})")
 FILTER = "reasoning_every_assistant_v1"
+TOOL_FORMAT = "lfm3_first_message_tools_v1"
 
 
 def normalize_calls(calls):
@@ -92,10 +93,23 @@ def encode(tokenizer, row):
     return encode_messages(tokenizer, messages)
 
 
-def encode_messages(tokenizer, messages):
-    rendered = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=False, preserve_thinking=True
+def render_dialog(tokenizer, messages):
+    # Step stores each tool list on the initial system OR user message.
+    # Transformers takes a single tools argument for the entire template call.
+    tools = messages[0].get("tools") or None
+    if isinstance(tools, str):
+        tools = json.loads(tools)
+    return tokenizer.apply_chat_template(
+        messages,
+        tools=tools,
+        tokenize=False,
+        add_generation_prompt=False,
+        preserve_thinking=True,
     )
+
+
+def encode_messages(tokenizer, messages):
+    rendered = render_dialog(tokenizer, messages)
     spans = []
     position = 0
     pieces = []
@@ -165,9 +179,7 @@ def segments(text, messages):
 
 
 def encode_batch(tokenizer, engine, dialogs):
-    rendered = tokenizer.apply_chat_template(
-        dialogs, tokenize=False, add_generation_prompt=False, preserve_thinking=True
-    )
+    rendered = (render_dialog(tokenizer, messages) for messages in dialogs)
     # Split at atomic LFM3 tokens only. Keep the user header newline with
     # the body because it may merge with leading whitespace in the prompt.
     parts = []
@@ -402,7 +414,7 @@ def main():
     p.add_argument("--tokens", type=int, default=2_000_000_000)
     p.add_argument("--fraction", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--out", type=Path, default=Path("data/2b"))
+    p.add_argument("--out", type=Path, default=Path("data/2b-tools"))
     p.add_argument("--revision", default="main")
     p.add_argument("--source-revision", default="main")
     a = p.parse_args()
@@ -443,6 +455,7 @@ def main():
     pool = (
         Path("pool")
         / FILTER
+        / TOOL_FORMAT
         / "loss-types-v2-tokenizers-1.0.0"
         / f"{info.sha}-{model_sha}-{a.seed}-{a.fraction}-{a.tokens}"
     )
@@ -479,6 +492,7 @@ def main():
         model_revision=model_sha,
         tokenizer=MODEL,
         tokenizers_version="1.0.0",
+        tool_format=TOOL_FORMAT,
         tokenizer_revision=model_sha,
         eos=tok.eos_token_id,
     )
