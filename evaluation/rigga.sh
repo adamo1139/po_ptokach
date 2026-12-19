@@ -86,8 +86,6 @@ if not nltk.download("punkt_tab", download_dir=os.environ["NLTK_DATA"], raise_on
     raise SystemExit("Failed to download punkt_tab")
 nltk.sent_tokenize("First sentence. Second sentence.")
 PYTHON
-        else
-            uv pip install datasets
         fi
         exec python -u "$here/thinking.py" "$1" "$model" "$revision" --port "${PORT:-8000}" \
             --workers "${WORKERS:-128}" --limit "${MAX_TOKENS:-24000}"

@@ -1,12 +1,31 @@
+import hashlib
 import io
 import json
 import unittest
 from unittest.mock import patch
 
-from evaluation.thinking import generate
+from evaluation.thinking import generate, gpqa_rows
 
 
 class ThinkingTest(unittest.TestCase):
+    def test_gpqa_csv(self):
+        header = "Question,Correct Answer,Incorrect Answer 1,Incorrect Answer 2,Incorrect Answer 3\n"
+        data = (
+            header
+            + "".join(f'"Question, {i}",yes,no,never,maybe\n' for i in range(198))
+        ).encode()
+        with patch("evaluation.thinking.urlopen", return_value=io.BytesIO(data)):
+            rows, digest = gpqa_rows()
+        self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+        self.assertEqual(len(rows), 198)
+        for row in rows:
+            self.assertIn(row["gold"] + ". yes", row["prompt"])
+        with patch(
+            "evaluation.thinking.urlopen", return_value=io.BytesIO(header.encode())
+        ):
+            with self.assertRaises(ValueError):
+                gpqa_rows()
+
     def completion(self, text, finish="stop", task="ifeval"):
         response = {
             "choices": [dict(text=text, finish_reason=finish)],

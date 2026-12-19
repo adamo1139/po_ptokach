@@ -2,6 +2,9 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
+import hashlib
+import io
 import json
 from pathlib import Path
 import random
@@ -11,16 +14,23 @@ from urllib.request import Request, urlopen
 from tqdm import tqdm
 
 
-def gpqa_rows():
-    from datasets import load_dataset
+GPQA_URL = "https://openaipublic.blob.core.windows.net/simple-evals/gpqa_diamond.csv"
 
-    data = load_dataset("Idavidrein/gpqa", "gpqa_diamond", split="train")
+
+def gpqa_rows():
+    with urlopen(GPQA_URL, timeout=90) as response:
+        raw = response.read()
+    data = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
+    questions = set()
     rng = random.Random(42)
     rows = []
     for item in data:
         choices = [item["Correct Answer"]] + [
             item[f"Incorrect Answer {i}"] for i in range(1, 4)
         ]
+        if not all(x and x.strip() for x in [item["Question"], *choices]):
+            raise ValueError("Incomplete GPQA Diamond row")
+        questions.add(item["Question"])
         order = list(range(4))
         rng.shuffle(order)
         options = "\n".join(
@@ -28,9 +38,9 @@ def gpqa_rows():
         )
         prompt = f"{item['Question']}\n\n{options}\n\nGive only the correct letter (A, B, C, or D) in your final answer."
         rows.append({"prompt": prompt, "gold": "ABCD"[order.index(0)]})
-    if len(rows) != 198:
+    if len(rows) != 198 or len(questions) != 198:
         raise ValueError("Unexpected GPQA Diamond size")
-    return rows
+    return rows, hashlib.sha256(raw).hexdigest()
 
 
 SAMPLING = {
@@ -117,7 +127,8 @@ def main():
         ):
             raise ValueError("Expected 541 IFEval prompts and 834 instructions")
     else:
-        rows = gpqa_rows()
+        rows, a.dataset_sha256 = gpqa_rows()
+        a.dataset_url = GPQA_URL
     prompts = []
     for row in rows:
         rendered = tok.apply_chat_template(

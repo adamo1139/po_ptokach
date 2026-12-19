@@ -34,8 +34,9 @@ instruction accuracy. They disabled thinking for IFEval. We keep it enabled
 for Loopy Pica and use [Google's scorer](https://github.com/google-research/google-research/tree/master/instruction_following_eval)
 on all 541 prompts and 834 instructions. The generation limit is our choice.
 
-[GPQA Diamond](https://huggingface.co/datasets/Idavidrein/gpqa) requires
-dataset access for the current HF account. Wróbel reports 30.30% zero-shot.
+GPQA Diamond uses the public CSV from [OpenAI Simple Evals](https://github.com/openai/simple-evals/blob/main/gpqa_eval.py).
+The runner records its URL and SHA-256 in settings.json. Keep answers.jsonl
+private because it contains benchmark questions. Wróbel reports 30.30% zero-shot.
 Their exact prompt and scoring procedure are unspecified. Our zero-shot run
 shuffles choices with seed 42 and expects a single final letter A–D with
 optional trailing period or closing parenthesis. Invalid answers count as errors.
