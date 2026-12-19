@@ -143,7 +143,10 @@ def forward(model, batch):
         conv_layout=layout,
         use_cache=False,
     )
-    if model.config._attn_implementation == "flash_attention_2":
+    if model.config._attn_implementation in (
+        "flash_attention_2",
+        "kernels-community/flash-attn2",
+    ):
         pos = batch["position_ids"][0]
         cu = torch.cat([torch.where(pos == 0)[0], torch.tensor([len(pos)])]).to(
             device, dtype=torch.int32

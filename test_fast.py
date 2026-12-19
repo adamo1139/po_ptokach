@@ -12,6 +12,19 @@ def summed_ce(weight, x, labels):
 
 
 class FastPath(unittest.TestCase):
+    def test_prebuilt_fa2_packing(self):
+        from unittest.mock import Mock
+
+        model = Mock(device=torch.device("cpu"), _packed_triton=True)
+        for backend in ("flash_attention_2", "kernels-community/flash-attn2"):
+            model.config._attn_implementation = backend
+            forward(model, sample())
+            kwargs = model.model.call_args.kwargs
+            for key in ("cu_seq_lens_q", "cu_seq_lens_k"):
+                self.assertEqual(kwargs[key].tolist(), [0, 4, 7])
+            self.assertEqual(kwargs["max_length_q"], 4)
+            self.assertEqual(kwargs["max_length_k"], 4)
+
     def test_muon(self):
         a, b = tiny().bfloat16(), tiny().bfloat16()
         baseline = Local(a)

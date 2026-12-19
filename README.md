@@ -63,12 +63,16 @@ hf upload RockTheBoat/po_ptokach data . --repo-type dataset
 
 ## Eight-GPU machine
 
-Use a CUDA-enabled torch wheel and matching CUDA toolkit. Install a matching
-FlashAttention 2 build on this machine. Compiling it requires nvcc.
+Use a stable Python 3.11 in a fresh venv. Transformers 5.24.1 can load
+precompiled FlashAttention 2 from Hugging Face Kernels for Torch 2.9/cu128.
+The commands below refuse source builds. The optimized trainer still JITs
+other kernels at runtime. To avoid that too, pass `--no-compile --no-liger
+--no-fused-loss --no-triton-conv` to train.py.
 
 ```bash
-uv pip install packaging ninja psutil setuptools wheel liger-kernel==0.8.7
-uv pip install --no-build-isolation 'flash-attn>=2.8,<3'
+uv pip install --only-binary=:all: torch==2.9.0 --index-url https://download.pytorch.org/whl/cu128
+uv pip install --only-binary=:all: -r requirements.txt 'kernels>=0.18.2,<0.19' liger-kernel==0.8.7
+python -c 'from kernels import get_kernel; print(get_kernel("kernels-community/flash-attn2", version=3).flash_attn_varlen_func)'
 hf download RockTheBoat/po_ptokach --repo-type dataset --local-dir data
 nvidia-smi topo -m
 OMP_NUM_THREADS=1 python -m unittest -v test_fast
