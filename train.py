@@ -12,7 +12,7 @@ import torch.distributed as dist
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from muloco import Local, Outer
 from network import backward, forward, isolate_convolutions
-from packed import CONTEXT, Packed, WORKERS, SYNC, STAGES, schedule
+from packed import USER_WEIGHT, CONTEXT, Packed, WORKERS, SYNC, STAGES, schedule
 from prepare import FILTER, MODEL
 
 
@@ -139,7 +139,11 @@ def main():
     if not args.benchmark and not args.resume and args.out.exists():
         raise FileExistsError(args.out)
     settings = dict(
-        meta=meta, lr=args.lr, outer_lr=args.outer_lr, momentum=args.momentum
+        meta=meta,
+        user_weight=USER_WEIGHT,
+        lr=args.lr,
+        outer_lr=args.outer_lr,
+        momentum=args.momentum,
     )
     torch.manual_seed(42 + rank)
     model = AutoModelForCausalLM.from_pretrained(
@@ -191,6 +195,7 @@ def main():
                 "train/tokens": tokens_seen,
                 "train/batch_tokens": count * WORKERS,
                 "train/reasoning_weight": weight,
+                "train/user_weight": USER_WEIGHT,
             }
         if rank == 0:
             print(

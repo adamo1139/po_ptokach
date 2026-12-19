@@ -9,6 +9,7 @@ import torch
 CONTEXT = 16384
 WORKERS = 8
 SYNC = 64
+USER_WEIGHT = 0.2
 STAGES = ((700_000_000, 12, 1.0), (300_000_000, 6, 0.05))
 
 
@@ -36,12 +37,14 @@ class Packed:
     def __init__(self, path):
         path = Path(path)
         self.meta = json.loads((path / "manifest.json").read_text())
+        if self.meta.get("loss_types") != {"normal": 0, "reasoning": 1, "user": 2}:
+            raise ValueError("Regenerate data with user loss masks using prepare.py")
         self.tokens = np.memmap(path / "tokens.bin", mode="r", dtype="<u4")
-        self.reasoning = np.memmap(path / "reasoning.bin", mode="r", dtype="u1")
+        self.loss_types = np.memmap(path / "loss_types.bin", mode="r", dtype="u1")
         self.starts = np.memmap(path / "starts.bin", mode="r", dtype="<u8")
         if (
             len(self.tokens) != self.meta["tokens"]
-            or len(self.reasoning) != len(self.tokens)
+            or len(self.loss_types) != len(self.tokens)
             or self.starts[0] != 0
         ):
             raise ValueError("Mismatched dataset files")
@@ -64,7 +67,9 @@ class Packed:
         pos = np.arange(n)
         pos -= np.maximum.accumulate(np.where(new, pos, 0))
         seq = new.cumsum(dtype=np.int32) - 1
-        weights = np.where(self.reasoning[start:stop], weight, 1.0).astype(np.float32)
+        weights = np.array([1.0, weight, USER_WEIGHT], dtype=np.float32)[
+            self.loss_types[start:stop]
+        ]
         return {
             key: torch.from_numpy(value).unsqueeze(0)
             for key, value in dict(

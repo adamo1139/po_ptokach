@@ -95,6 +95,7 @@ class DataTest(unittest.TestCase):
                 },
             ]
         }
+        tool["conversations"][0]["content"] = "\n\nCalculate 3+7."
         rows = [self.row, tool] * 20
         expected = [encode(tok, row) for row in rows[:2]]
         actual = encode_batch(tok, engine, [marked_messages(row) for row in rows])
@@ -123,8 +124,8 @@ class DataTest(unittest.TestCase):
 
     def test_mask(self):
         ids, mask = encode(self.tok, self.row)
-        self.assertEqual(mask[ids == 1].tolist(), [0, 1, 0, 1])
-        self.assertEqual(mask.sum(), 2)
+        self.assertEqual(mask[ids == 1].tolist(), [2, 1, 2, 1])
+        self.assertEqual((mask == 1).sum(), 2)
         self.assertEqual((ids == 2).sum(), 2)
 
     def test_reject_entire_dialog(self):
@@ -167,9 +168,10 @@ class DataTest(unittest.TestCase):
             self.assertEqual(calls, ["b"])
             stats = pack(shuffled(index, n), Path(d), n)
             self.assertEqual(stats["reasoning_tokens"], 2)
+            self.assertGreater(stats["user_tokens"], 0)
             self.assertEqual(stats["conversation_filter"], FILTER)
             self.assertEqual(np.fromfile(Path(d) / "tokens.bin", "<u4").size, n)
-            self.assertEqual((Path(d) / "reasoning.bin").stat().st_size, n)
+            self.assertEqual((Path(d) / "loss_types.bin").stat().st_size, n)
 
     def test_stop_inside_shard(self):
         class Counted(io.BytesIO):
@@ -186,7 +188,7 @@ class DataTest(unittest.TestCase):
             self.assertEqual(len(index), 2)
             result = list(shuffled(index, n + 1))
             self.assertEqual(sum(len(x) for x, _ in result), n + 1)
-            self.assertTrue(all(m.any() for _, m in result))
+            self.assertTrue(all((m == 1).any() for _, m in result))
 
     def test_budget(self):
         rounds, limit = budget(2)
@@ -227,5 +229,11 @@ class DataTest(unittest.TestCase):
             self.assertEqual(block["input_ids"][0, n].item(), 42)
             self.assertEqual(block["position_ids"][0, n:].tolist(), [0, 1, 2, 3])
             self.assertEqual(block["seq_idx"][0, n:].tolist(), [1] * 4)
-            self.assertEqual(block["weights"].lt(1).sum(), 2)
+            self.assertEqual(block["weights"].eq(0.05).sum(), 2)
+            for reasoning_weight in (1.0, 0.05):
+                weights = data.block(1, n, reasoning_weight)["weights"][0].numpy()
+                types = data.loss_types[1 : n + 1]
+                for kind, value in enumerate((1.0, reasoning_weight, 0.2)):
+                    self.assertTrue((types == kind).any())
+                    np.testing.assert_allclose(weights[types == kind], value)
             self.assertEqual(data.block(1, 3, 1)["input_ids"][0, 0], data.tokens[0])

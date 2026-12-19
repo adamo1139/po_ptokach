@@ -21,6 +21,8 @@ MODEL = "LiquidAI/LFM3-1.7B-Base"
 START, END = "\ue000TRACE_START\ue000", "\ue000TRACE_END\ue000"
 
 
+USER_START, USER_END = "\ue000USER_START\ue000", "\ue000USER_END\ue000"
+MARKERS = re.compile(f"({START}|{END}|{USER_START}|{USER_END})")
 FILTER = "reasoning_every_assistant_v1"
 
 
@@ -56,6 +58,13 @@ def marked_messages(row):
     assistants = 0
     for turn in row["conversations"]:
         msg = dict(turn)
+        if msg["role"] == "user":
+            content = msg.get("content") or ""
+            if isinstance(content, str):
+                msg["content"] = USER_START + content + USER_END
+            else:
+                items = content if isinstance(content, list) else [content]
+                msg["content"] = [USER_START, *items, USER_END]
         if msg["role"] == "assistant":
             assistants += 1
             trace = msg.get("reasoning_content")
@@ -88,31 +97,24 @@ def encode_messages(tokenizer, messages):
         messages, tokenize=False, add_generation_prompt=False, preserve_thinking=True
     )
     spans = []
-    removed = 0
-    for m in re.finditer(START + "(.*?)" + END, rendered, re.S):
-        start = m.start() - removed
-        spans.append((start, start + len(m[1])))
-        removed += len(START) + len(END)
-    expected = sum(
-        bool(t.get("reasoning_content")) for t in messages if t["role"] == "assistant"
-    )
-    if (
-        len(spans) != expected
-        or rendered.count(START) != expected
-        or rendered.count(END) != expected
-    ):
-        raise ValueError("Template lost reasoning or marker collision")
-    text = rendered.replace(START, "").replace(END, "")
+    position = 0
+    pieces = []
+    for part, kind in segments(rendered, messages):
+        if kind and part:
+            spans.append((position, position + len(part), kind))
+        position += len(part)
+        pieces.append(part)
+    text = "".join(pieces)
     encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
     ids = np.asarray(encoded["input_ids"], dtype="<u4")
     mask = np.zeros(len(ids), dtype=np.uint8)
     if spans:
         left, right = np.asarray(encoded["offset_mapping"]).T
-        for a, b in spans:
+        for a, b, kind in spans:
             selected = (right > a) & (left < b)
             if not selected.any():
                 raise ValueError("Reasoning has no mapped tokens")
-            mask[selected] = 1
+            mask[selected] = kind
     return ids, mask
 
 
@@ -135,7 +137,7 @@ def load_engine(path, threads):
         raise RuntimeError("Expected tokenizers 1.0.0 in .tok-v1")
     native.set_max_threads(threads)
     engine = native.Tokenizer.from_file(str(path)).compile()
-    for tag in ("<think>", "</think>"):
+    for tag in ("<think>", "</think>", "<|im_start|>", "<|im_end|>"):
         if engine.encode(tag, add_special_tokens=False).ids != [
             engine.token_to_id(tag)
         ]:
@@ -143,35 +145,61 @@ def load_engine(path, threads):
     return engine
 
 
+def segments(text, messages):
+    expected = [
+        START if m["role"] == "assistant" else USER_START
+        for m in messages
+        if m["role"] in ("assistant", "user")
+    ]
+    fields = MARKERS.split(text)
+    if (
+        len(fields) != 4 * len(expected) + 1
+        or fields[1::4] != expected
+        or fields[3::4] != [END if tag == START else USER_END for tag in expected]
+    ):
+        raise ValueError("Missing or misplaced loss marker")
+    yield fields[0], 0
+    for i, tag in enumerate(expected):
+        yield fields[4 * i + 2], 1 if tag == START else 2
+        yield fields[4 * i + 4], 0
+
+
 def encode_batch(tokenizer, engine, dialogs):
     rendered = tokenizer.apply_chat_template(
         dialogs, tokenize=False, add_generation_prompt=False, preserve_thinking=True
     )
-    # v1 doesn't return offsets. Split only next to the atomic LFM3 think
-    # tags inserted by the template. Literal tags in user content stay intact.
+    # Split at atomic LFM3 tokens only. Keep the user header newline with
+    # the body because it may merge with leading whitespace in the prompt.
     parts = []
-    sizes = []
+    layouts = []
+    header = "<|im_start|>user\n"
+    role_id, newline = engine.encode("user\n", add_special_tokens=False).ids
     for text, messages in zip(rendered, dialogs, strict=True):
-        expected = sum(m["role"] == "assistant" for m in messages)
-        segments = re.split(START + "|" + END, text)
-        if len(segments) != 2 * expected + 1 or any(
-            not segments[i - 1].endswith("<think>")
-            or not segments[i + 1].startswith("</think>")
-            for i in range(1, len(segments), 2)
-        ):
-            raise ValueError("Missing or misplaced reasoning marker")
-        sizes.append(len(segments))
-        parts.extend(segments)
+        layout = []
+        for part, kind in segments(text, messages):
+            if kind == 2:
+                if not parts[-1].endswith(header):
+                    raise ValueError("Unexpected LFM3 user header")
+                parts[-1] = parts[-1][: -len("user\n")]
+                part = "user\n" + part
+            parts.append(part)
+            layout.append(kind)
+        layouts.append(layout)
     encodings = iter(engine.encode_batch(parts, add_special_tokens=False))
-    for size in sizes:
-        arrays = [np.from_dlpack(next(encodings).ids_dlpack) for _ in range(size)]
+    for layout in layouts:
+        arrays = [np.from_dlpack(next(encodings).ids_dlpack) for _ in layout]
         ids = np.concatenate(arrays, dtype="<u4", casting="unsafe")
-        mask = np.empty(len(ids), dtype=np.uint8)
+        mask = np.zeros(len(ids), dtype=np.uint8)
         offset = 0
-        for i, arr in enumerate(arrays):
-            if i % 2 and not len(arr):
+        for kind, arr in zip(layout, arrays, strict=True):
+            if kind == 1 and not len(arr):
                 raise ValueError("Empty reasoning tokens")
-            mask[offset : offset + len(arr)] = i % 2
+            skip = 0
+            if kind == 2:
+                if len(arr) < 2 or arr[0] != role_id:
+                    raise ValueError("Unexpected LFM3 user role tokens")
+                skip = 2 if arr[1] == newline else 1
+            mask[offset + skip : offset + len(arr)] = kind
             offset += len(arr)
         yield ids, mask
 
@@ -300,7 +328,7 @@ def shuffled(index, budget):
             f.seek(pos)
             raw = zlib.decompress(f.read(size))
         mask = np.frombuffer(raw, "u1", offset=4 * n)
-        keep = max(n - excess, int(mask.argmax()) + 1)
+        keep = max(n - excess, int((mask == 1).argmax()) + 1)
         cuts[i] = keep
         excess -= n - keep
     if excess:
@@ -321,7 +349,7 @@ def shuffled(index, budget):
 
 
 def pack(rows, dest, budget):
-    count = dialogs = reasoning = 0
+    count = dialogs = reasoning = users = 0
     offsets = []
     with (
         tqdm(
@@ -333,20 +361,21 @@ def pack(rows, dest, budget):
             disable=None,
         ) as progress,
         (dest / "tokens.bin").open("wb") as ids,
-        (dest / "reasoning.bin").open("wb") as mask,
+        (dest / "loss_types.bin").open("wb") as mask,
     ):
         for x, m in rows:
             if not len(x):
                 raise ValueError("Empty tokenized conversation")
             n = min(len(x), budget - count)
-            if not m[:n].any():
+            if not (m[:n] == 1).any():
                 raise ValueError("Final cut would remove all reasoning")
             offsets.append(count)
             ids.write(x[:n].tobytes())
             mask.write(m[:n].tobytes())
             count += n
             dialogs += 1
-            reasoning += int(m[:n].sum())
+            reasoning += int((m[:n] == 1).sum())
+            users += int((m[:n] == 2).sum())
             progress.set_postfix(rozmowy=dialogs, refresh=False)
             progress.update(n)
             if count == budget:
@@ -354,6 +383,8 @@ def pack(rows, dest, budget):
                 return dict(
                     tokens=count,
                     reasoning_tokens=reasoning,
+                    user_tokens=users,
+                    loss_types={"normal": 0, "reasoning": 1, "user": 2},
                     dialogs=dialogs,
                     dialogs_with_reasoning=dialogs,
                     conversation_filter=FILTER,
@@ -412,7 +443,7 @@ def main():
     pool = (
         Path("pool")
         / FILTER
-        / "encoded-tokenizers-1.0.0"
+        / "loss-types-v2-tokenizers-1.0.0"
         / f"{info.sha}-{model_sha}-{a.seed}-{a.fraction}-{a.tokens}"
     )
     pool.mkdir(parents=True, exist_ok=True)

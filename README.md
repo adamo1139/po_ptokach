@@ -27,8 +27,8 @@ python -u prepare.py --threads 16 --batch-size 64
 
 The extra install is needed once on the preparation machine. Transformers
 requires tokenizers 0.23 for chat rendering. The script loads the isolated
-1.0.0 engine for native parallel batch encoding. Reasoning boundaries sit next
-to atomic LFM3 think tags. Startup compares IDs and masks to the offset-based
+1.0.0 engine for native parallel batch encoding. User and reasoning spans are tracked
+using LFM3 message and think tags. Startup compares IDs and masks to the offset-based
 reference. Compression runs in parallel and preserves input order. Changing
 thread count or batch size reuses the same v1 cache. Earlier 0.23 caches stay
 separate. An interrupted shard restarts from its beginning.
@@ -99,16 +99,18 @@ Initial tuning assumptions are peak LR 2e-5 with RMS-matched Muon scaling,
 32-step warmup, cosine decay, outer LR 0.7 and momentum 0.6. Validate loss on
 the target machine. There is no automatic LR search or 12-hour cutoff.
 
-| Stage | Targets | Local steps | Sync rounds | Packs per step per GPU | Reasoning weight |
-|---|---:|---:|---:|---:|---:|
-| 1 | 700,000,000 | 768 | 12 | 6–7 | 1 |
-| 2 | 300,000,000 | 384 | 6 | 5–6 | 0.05 |
+| Stage | Targets | Local steps | Sync rounds | Packs per step per GPU | Reasoning weight | User weight |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 700,000,000 | 768 | 12 | 6–7 | 1 | 0.2 |
+| 2 | 300,000,000 | 384 | 6 | 5–6 | 0.05 | 0.2 |
 
 Each pack has 16,384 targets except for one short tail per worker per stage.
 At seven packs the machine consumes 917,504 tokens per update. Each independent
 worker uses 114,688 of those. The scheduler varies accumulation to finish both
-stages on full sync boundaries. The loss divides by target count before weighting
-changes the gradient scale. All prompts, wrappers and final responses have weight 1.
+stages on full sync boundaries. Sum weighted cross-entropy and divide by the number
+of targets. User content gets weight 0.2 throughout. System messages, tool
+outputs, final answers and standalone wrapper tokens keep weight 1. Regenerate
+older datasets with `prepare.py` to produce `loss_types.bin`.
 
 Conversation starts reset positions and insert an EOS input to predict the first
 token. Long conversations can span blocks, with one predecessor token carried
@@ -128,7 +130,7 @@ The final weights and tokenizer stay local under `final/`.
 Run `wandb login` on the training host or set `WANDB_API_KEY` in the environment.
 Rank zero logs one run to `zakrecona_sroka` under the default account or
 `WANDB_ENTITY`. Benchmarks get separate runs. Each local update records rank
-zero loss and gradient norm, LR, reasoning weight and aggregate token counts.
+zero loss and gradient norm, LR, user and reasoning weights and aggregate token counts.
 At each outer update, `round/loss` is the weighted loss summed across all
 workers divided by the round's total target count. Throughput includes outer
 synchronization and excludes checkpoint writes. Resume reads `wandb_id` from

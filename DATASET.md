@@ -24,9 +24,10 @@ the selected shards. The recorded chat template preserves earlier reasoning.
 Selected conversations were shuffled and trimmed to the exact token budget.
 Source turn loss masks are ignored.
 
-Read tokens.bin as little-endian uint32 and reasoning.bin as uint8, one entry
-per target token. A 1 marks any token overlapping assistant reasoning text.
-All other tokens, including prompt and wrapper tokens, are supervised normally.
+Read tokens.bin as little-endian uint32 and loss_types.bin as uint8, one entry
+per target token. Code 0 marks ordinary targets, 1 marks assistant reasoning,
+and 2 marks user content. The training recipe weights user tokens at 0.2
+throughout, reasoning at 1 then 0.05, and all other tokens at 1.
 See manifest.json for exact revisions, counts, sample settings and SHA-256 digests.
 
 starts.bin contains the zero-based token offset of each conversation as
