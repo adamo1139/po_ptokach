@@ -5,7 +5,9 @@ license:
 source_datasets:
 - stepfun-ai/Step-3.5-Flash-SFT
 ---
-# Step conversations for LFM3-1.7B-Base
+# loopy pica
+
+Step conversations for LFM3-1.7B-Base.
 
 Derived from [StepFun's Step-3.5-Flash-SFT](https://huggingface.co/datasets/stepfun-ai/Step-3.5-Flash-SFT).
 Both [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) and

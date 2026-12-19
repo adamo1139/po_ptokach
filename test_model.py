@@ -195,7 +195,7 @@ class TrackingTest(unittest.TestCase):
             self.assertIsNone(start_tracking(1, {}, folder))
             init.assert_not_called()
             start_tracking(0, {}, folder)
-            self.assertEqual(init.call_args.kwargs["project"], "zakrecona strona")
+            self.assertEqual(init.call_args.kwargs["project"], "loopy pica")
             self.assertEqual(init.call_args.kwargs["id"], "previous")
             self.assertEqual(init.call_args.kwargs["resume"], "allow")
             start_tracking(0, {}, folder, 64)

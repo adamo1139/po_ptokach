@@ -31,7 +31,7 @@ def start_tracking(rank, settings, resume=None, benchmark=0):
     prior = resume / "wandb_id" if resume and not benchmark else None
     run_id = prior.read_text().strip() if prior and prior.exists() else None
     return wandb.init(
-        project="zakrecona strona",
+        project="loopy pica",
         job_type="benchmark" if benchmark else "train",
         config=dict(
             **settings,

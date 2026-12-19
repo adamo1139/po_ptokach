@@ -1,4 +1,4 @@
-# zakrecona strona
+# loopy pica
 
 Full-parameter fine-tuning of [LiquidAI/LFM3-1.7B-Base](https://huggingface.co/LiquidAI/LFM3-1.7B-Base)
 on a random sample from [Step-3.5-Flash-SFT](https://huggingface.co/datasets/stepfun-ai/Step-3.5-Flash-SFT).
@@ -172,7 +172,7 @@ The final weights and tokenizer stay local under `final/`.
 ## Weights & Biases
 
 Run `wandb login` on the training host or set `WANDB_API_KEY` in the environment.
-Rank zero logs one run to `zakrecona strona` under the default account or
+Rank zero logs one run to `loopy pica` under the default account or
 `WANDB_ENTITY`. Benchmarks get separate runs. Each local update records rank
 zero loss and gradient norm, LR, user and reasoning weights and aggregate token counts.
 At each outer update, `round/loss` is the weighted loss summed across all
