@@ -23,7 +23,11 @@ EXPORTS = {1_600_000_000: "1600m", 1_800_000_000: "1800m", TOTAL_TOKENS: "final"
 CONTINUE_MODEL = "RockTheBoat/loopy-pica-1.7B-2000M"
 CONTINUE_REVISION = "4998d2378d4f4cc51dd75d09223521fca7a94546"
 CONTINUE_CONTEXT = 32768
-CONTINUE_SEGMENTS = tuple((n // 4, steps // 4, w) for n, steps, w in SEGMENTS)
+CONTINUE_REASONING_WEIGHT = 0.3
+REASONING_TAIL = 1024
+CONTINUE_SEGMENTS = tuple(
+    (n // 4, steps // 4, CONTINUE_REASONING_WEIGHT) for n, steps, _ in SEGMENTS
+)
 CONTINUE_EXPORTS = {400_000_000: "400m", 450_000_000: "450m", 500_000_000: "final"}
 WHOLE = "whole_dialogs_32k_v1"
 
@@ -104,9 +108,14 @@ class Packed:
         pos = np.arange(n)
         pos -= np.maximum.accumulate(np.where(new, pos, 0))
         seq = new.cumsum(dtype=np.int32) - 1
-        weights = np.array([1.0, weight, USER_WEIGHT], dtype=np.float32)[
-            self.loss_types[start:stop]
-        ]
+        kinds = self.loss_types[start:stop]
+        weights = np.array([1.0, weight, USER_WEIGHT], dtype=np.float32)[kinds]
+        if self.whole:
+            # Whole-dialog packs contain complete traces. Tags have type 0,
+            # so each run covers only the reasoning content of one turn.
+            edges = np.flatnonzero(np.diff(kinds == 1, prepend=False, append=False))
+            for begin, end in edges.reshape(-1, 2):
+                weights[max(begin, end - REASONING_TAIL) : end] = 1.0
         return {
             key: torch.from_numpy(value).unsqueeze(0)
             for key, value in dict(

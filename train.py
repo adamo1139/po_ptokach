@@ -20,6 +20,7 @@ from packed import (
     CONTINUE_MODEL,
     CONTINUE_REVISION,
     CONTINUE_SEGMENTS,
+    REASONING_TAIL,
     CONTINUE_EXPORTS,
     Packed,
     WORKERS,
@@ -285,7 +286,13 @@ def main():
         momentum=args.momentum,
     )
     if data.whole:
-        settings.update(initial_model=model_id, initial_revision=model_revision)
+        settings.update(
+            initial_model=model_id,
+            initial_revision=model_revision,
+            reasoning_tail_tokens=REASONING_TAIL,
+            reasoning_tail_weight=1.0,
+            answer_weight=1.0,
+        )
         if rank == 0:
             print(f"Continuation checkpoint: {model_id} @ {model_revision}", flush=True)
     if args.muon_lr != args.lr:

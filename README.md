@@ -60,8 +60,12 @@ Earlier 500M manifests naming the SFT merge remain usable because the
 tokenizer files and chat template are identical. The trainer records the
 actual initial checkpoint separately from the dataset provenance.
 The original schedule is scaled to 576 steps with a 64-step warmup and the
-same average batch. Reasoning weight is 1 through 350M targets then 0.05.
-User weight is 0.2. Exports go to `runs/continue-500m` at 400M, 450M and 500M.
+same average batch. Throughout continued SFT, user content has weight 0.2
+and reasoning content has weight 0.3 except for the last 1,024 tokens of
+each assistant reasoning trace, which have weight 1.0. Shorter traces get
+full weight throughout. Answers, wrappers, system and tool tokens keep
+weight 1.0. The trainer applies these weights at read time using the existing
+loss types. Exports go to `runs/continue-500m` at 400M, 450M and 500M.
 The reader rejects a pack that would split a conversation.
 
 ## Prepare data

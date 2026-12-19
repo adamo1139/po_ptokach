@@ -171,3 +171,34 @@ class ContinuationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 data.block(start, n, 1)
         self.assertEqual(data.block(5, 8, 1)["input_ids"][0, [0, 4]].tolist(), [99, 99])
+
+    def test_continuation_loss_weights(self):
+        from packed import Packed
+
+        data = Packed.__new__(Packed)
+        data.whole = True
+        data.context = 32768
+        data.meta = {"eos": 99}
+        kinds, expected = [], []
+        # Two multi-turn dialogs, including both sides of the cutoff.
+        offsets = []
+        for turns in ((3072, 17), (1024, 1025)):
+            offsets.append(len(kinds))
+            for n in turns:
+                kinds.extend([2, 2, 0] + [1] * n + [0, 0, 0])
+                expected.extend(
+                    [0.2, 0.2, 1.0]
+                    + [0.3] * max(0, n - 1024)
+                    + [1.0] * min(n, 1024)
+                    + [1.0] * 3
+                )
+        data.starts = np.array(offsets, dtype="<u8")
+        data.tokens = np.arange(len(kinds), dtype="<u4")
+        data.loss_types = np.array(kinds, dtype="u1")
+        for _, _, weight in CONTINUE_SEGMENTS:
+            self.assertEqual(weight, 0.3)
+            block = data.block(0, len(kinds), weight)
+            np.testing.assert_array_equal(
+                block["weights"][0].numpy(), np.array(expected, dtype="f4")
+            )
+        np.testing.assert_array_equal(data.loss_types, kinds)
