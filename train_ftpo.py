@@ -129,11 +129,17 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--global-batch", type=int, default=BATCH)
+    parser.add_argument("--save-each-epoch", action="store_true")
     args = parser.parse_args()
     if min(args.epochs, args.global_batch) < 1:
         parser.error("Epochs and global batch must be positive")
     if args.out.exists() and not args.smoke:
         raise FileExistsError(args.out)
+    if args.save_each_epoch and not args.smoke:
+        for epoch in range(1, args.epochs + 1):
+            checkpoint = args.out.parent / f"{args.out.name}-epoch-{epoch}"
+            if checkpoint.exists():
+                raise FileExistsError(checkpoint)
     s = selection(args.data, args.selection)
     rows = [
         json.loads(line)
@@ -237,6 +243,24 @@ def main():
                     dict(epoch=epoch, loss=loss, win=win, grad_norm=norm.item(), lr=lr),
                     step=step,
                 )
+        if args.save_each_epoch and not args.smoke and step % (steps // epochs) == 0:
+            if rank == 0:
+                directory = args.out.parent / f"{args.out.name}-epoch-{epoch}"
+                directory.parent.mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(dir=directory.parent) as tmp:
+                    stage = Path(tmp)
+                    save_adapter(
+                        model,
+                        stage / "adapter",
+                        "RockTheBoat/loopy-pica-1.7B-SFT-v2",
+                        args.revision,
+                    )
+                    (stage / "ftpo.json").write_text(
+                        json.dumps(dict(report, epoch=epoch, step=step))
+                    )
+                    stage.rename(directory)
+                print("Saved", directory, flush=True)
+            dist.barrier(device_ids=[rank])
     if args.smoke:
         if not any(bool(m.b.weight.count_nonzero()) for _, _, m in plain.adapters):
             raise RuntimeError("No adapter updates")

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import random
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 import numpy as np
@@ -175,6 +176,75 @@ def worker(rank, args, groups, out):
             bar.update(size)
 
 
+def write_filtered(source, out, rows, split, scores):
+    kept, filtered_scores, train = [], {}, []
+    for i in split["train"]:
+        row = rows[i]
+        # Preserve signal for long closures and controls against early stopping.
+        threshold = (
+            2
+            if row["kind"] == "continue"
+            or (row["kind"] == "close" and row["reasoning_tokens"] >= 8192)
+            else 1
+        )
+        pairs = [
+            (token, gap)
+            for token, gap in zip(row["rejected"], scores[i], strict=True)
+            if gap < threshold
+        ]
+        if pairs:
+            train.append(len(kept))
+            filtered_scores[len(kept)] = [gap for _, gap in pairs]
+            kept.append(
+                dict(row, dialog=len(kept), rejected=[token for token, _ in pairs])
+            )
+    if not train:
+        raise ValueError("No training records passed margin filtering")
+    held = list(range(len(kept), len(kept) + len(split["holdout"])))
+    for i in split["holdout"]:
+        kept.append(dict(rows[i], dialog=len(kept)))
+    manifest = json.loads((source / "manifest.json").read_text())
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out.parent) as tmp:
+        stage = Path(tmp)
+        (stage / "tokens.bin").symlink_to((source / "tokens.bin").resolve())
+        with (stage / "pairs.jsonl").open("w") as f:
+            for row in kept:
+                print(json.dumps(row), file=f)
+        hashes = {
+            "tokens.bin": split["sha256"]["tokens.bin"],
+            "pairs.jsonl": checksum(stage / "pairs.jsonl"),
+        }
+        manifest.update(dialogs=len(kept), preferences=len(kept), sha256=hashes)
+        for name, value in (
+            ("manifest.json", manifest),
+            (
+                "english.json",
+                dict(
+                    split,
+                    train=train,
+                    holdout=held,
+                    counts={"english": len(kept)},
+                    sha256=hashes,
+                ),
+            ),
+            (
+                "signal.json",
+                dict(
+                    source=split["sha256"],
+                    before=summarize(rows, scores, split["train"]),
+                    after=summarize(kept, filtered_scores, train),
+                ),
+            ),
+        ):
+            (stage / name).write_text(json.dumps(value, indent=2))
+        stage.rename(out)
+    print(
+        f"Saved {len(train):,} training rows and {len(held):,} untouched holdout preferences to {out}"
+    )
+    print(json.dumps(summarize(kept, filtered_scores, train)["all"], indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
@@ -185,7 +255,11 @@ def main():
     )
     parser.add_argument("--percent", type=int, default=5)
     parser.add_argument("--seed", type=int, default=3407)
+    parser.add_argument("--filter-out", type=Path)
     args = parser.parse_args()
+    if args.filter_out and args.filter_out.exists():
+        selection(args.filter_out, args.filter_out / "english.json")
+        return
     if not 1 <= args.percent <= 100:
         parser.error("--percent must be between 1 and 100")
     workers = torch.cuda.device_count()
@@ -206,6 +280,32 @@ def main():
         name: sample_split(rows, split[name], args.percent, args.seed)
         for name in ("train", "holdout")
     }
+    base_cache = f"{WEIGHTS}-{split['sha256']['pairs.jsonl']}-{workers}-v1"
+    scores = {}
+    if args.filter_out:
+        # Locate the previous sampled audit by its original cache key.
+        previous_key = hashlib.sha256(
+            (base_cache + json.dumps(sample, sort_keys=True)).encode()
+        ).hexdigest()[:16]
+        previous_groups = partition(
+            [
+                {"close": rows[i]["prefix_length"]}
+                for i in sorted(sample["train"] + sample["holdout"])
+            ],
+            workers,
+        )
+        previous_ids = sorted(sample["train"] + sample["holdout"])
+        for rank, group in enumerate(previous_groups):
+            path = Path("runs/ftpo-signal") / previous_key / f"gpu-{rank}.jsonl"
+            if path.is_file():
+                with path.open() as f:
+                    for j, line in zip(group, f):
+                        if not line.endswith("\n"):
+                            break
+                        i = previous_ids[j]
+                        scores[i] = checked(line, i, rows[i])
+        sample = {"train": split["train"], "holdout": []}
+        print(f"Reusing {sum(i in scores for i in split['train']):,} training scores")
     ids = sorted(sample["train"] + sample["holdout"])
     for i in ids:
         r = rows[i]
@@ -216,24 +316,29 @@ def main():
             or tokens[r["offset"] + r["prefix_length"]] != r["chosen"]
         ):
             raise ValueError(f"Invalid prefix {i}")
+    ids = [i for i in ids if i not in scores]
     parts = partition([{"close": rows[i]["prefix_length"]} for i in ids], workers)
     groups = [[ids[j] for j in group] for group in parts]
     cache = f"{WEIGHTS}-{split['sha256']['pairs.jsonl']}-{workers}-v1"
-    if len(ids) != len(rows):
+    if args.filter_out:
+        cache += "-filter-" + json.dumps(ids)
+    elif len(ids) != len(rows):
         cache += json.dumps(sample, sort_keys=True)
     key = hashlib.sha256(cache.encode()).hexdigest()[:16]
     out = Path("runs/ftpo-signal") / key
     out.mkdir(parents=True, exist_ok=True)
     print(
-        f"Frozen baseline on {workers} GPUs, {len(ids):,}/{len(rows):,} records ({args.percent}%). Scores in {out}",
+        f"Frozen baseline on {workers} GPUs, {len(ids):,}/{len(rows):,} records. Scores in {out}",
         flush=True,
     )
     torch.multiprocessing.spawn(worker, args=(args, groups, out), nprocs=workers)
-    scores = {}
     for rank, indices in enumerate(groups):
         with (out / f"gpu-{rank}.jsonl").open() as f:
             for i, line in zip(indices, f, strict=True):
                 scores[i] = checked(line, i, rows[i])
+    if args.filter_out:
+        write_filtered(args.data, args.filter_out, rows, split, scores)
+        return
     report = dict(
         sampling=dict(percent=args.percent, seed=args.seed, ids=sample),
         revision=args.revision,
