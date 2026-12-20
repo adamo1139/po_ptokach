@@ -70,8 +70,8 @@ class ContinuationTest(unittest.TestCase):
         saves = []
         from train import CONTINUE_SYNC
 
-        self.assertEqual(CONTINUE_SYNC, 64)
-        self.assertEqual(sum(n // CONTINUE_SYNC for _, n, _ in CONTINUE_SEGMENTS), 9)
+        self.assertEqual(CONTINUE_SYNC, 16)
+        self.assertEqual(sum(n // CONTINUE_SYNC for _, n, _ in CONTINUE_SEGMENTS), 36)
         for step, _, batch in schedule(0, CONTINUE_SEGMENTS, 32768):
             total += sum(n for _, n in batch) * WORKERS
             if total in CONTINUE_EXPORTS:

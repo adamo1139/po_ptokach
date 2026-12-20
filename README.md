@@ -71,7 +71,7 @@ The arrival timeout is one hour. Each rank prints progress every 16 steps
 and its wait time. The launcher uses loopback for this single-host job.
 
 The original schedule is scaled to 576 steps with a 40-step warmup and the
-same average batch. MuLoCo synchronizes every 64 steps for 9 rounds. Throughout continued SFT, user content has weight 0.2
+same average batch. MuLoCo synchronizes every 16 steps for 36 rounds. Throughout continued SFT, user content has weight 0.2
 and reasoning content has weight 0.3 except for the last 1,024 tokens of
 each assistant reasoning trace, which have weight 1.0. Shorter traces get
 full weight throughout. Answers, wrappers, system and tool tokens keep
