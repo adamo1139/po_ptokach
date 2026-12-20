@@ -9,6 +9,47 @@ import numpy as np
 import prepare_ftpo as f
 
 
+def scalar_reference(ids, row, meta, logits, allowed, restarts, k):
+    import torch
+
+    kind = row["kind"]
+    close = meta["closing"]
+    pos = row["close"]
+    if ids[pos] != close or not torch.isfinite(logits).all():
+        raise ValueError("Invalid boundary or nonfinite logits")
+    if kind == "close":
+        # Ordinary alternatives compete against a demonstrated stop.
+        bad = allowed[logits[0, allowed].topk(k).indices].tolist()
+    elif kind == "continue":
+        # Highest premature close probability among real intermediate boundaries.
+        early = logits.float().log_softmax(-1)[:, close]
+        pos = row["mids"][int(early.argmax())]
+        bad = [close]
+    elif kind == "answer":
+        pos += 1
+        bad = [meta["opening"], close, meta["eos"]]
+        # Include a possible untagged restart only when it is a plausible
+        # continuation BOTH before and after the close. Never reject the label.
+        before, after = logits.topk(min(40, logits.shape[-1])).indices.tolist()
+        for token in after:
+            if token in restarts and token in before and token != ids[pos]:
+                bad.append(token)
+                break
+    else:
+        raise ValueError(kind)
+    good = int(ids[pos])
+    if good in bad or not bad or not 0 < pos < len(ids):
+        raise ValueError("Ambiguous preference")
+    return dict(
+        kind=kind,
+        offset=row["offset"],
+        prefix_length=pos,
+        chosen=good,
+        rejected=bad,
+        reasoning_tokens=row["reasoning_tokens"],
+    )
+
+
 class FTPOTest(unittest.TestCase):
     def test_prior_fingerprints_and_checksum(self):
         with TemporaryDirectory() as d:
@@ -126,9 +167,9 @@ class FTPOTest(unittest.TestCase):
                         logits[:, 6] = 2
                         logits[:, 7] = 1
                         logits[-1, 3] = 3
-                        record = f.choose(
-                            ids, row, meta, logits, torch.arange(5, 64), {6, 9}, 2
-                        )
+                        record = f.choose_pack(
+                            [ids], [row], meta, [logits], torch.arange(5, 64), {6, 9}, 2
+                        )[0]
                         pos = record["prefix_length"]
                         self.assertEqual(record["chosen"], ids[pos])
                         self.assertNotIn(record["chosen"], record["rejected"])
@@ -149,6 +190,46 @@ class FTPOTest(unittest.TestCase):
             (folder / "0.jsonl").write_text("")
             with self.assertRaises(ValueError):
                 f.publish(folder, meta, rows, folder, groups, 2)
+
+    def test_batched_decisions(self):
+        import torch
+
+        generator = torch.Generator().manual_seed(7)
+        meta = dict(opening=2, closing=3, eos=1)
+        allowed = torch.arange(5, 128)
+        rows, inputs, logits, expected = [], [], [], []
+        for i, kind in enumerate(f.MIX * 8):
+            row = dict(
+                offset=i * 9,
+                kind=kind,
+                mids=list(range(1, 2 + i % 4)),
+                close=6,
+                reasoning_tokens=4,
+            )
+            ids = np.array([0, 2, 6, 7, 6, 8, 3, 9, 1])
+            scores = torch.randn(len(f.positions(row)), 128, generator=generator)
+            rows.append(row)
+            inputs.append(ids)
+            logits.append(scores)
+            expected.append(
+                scalar_reference(ids, row, meta, scores, allowed, {6, 9, 10, 30}, 4)
+            )
+        self.assertEqual(
+            f.choose_pack(inputs, rows, meta, logits, allowed, {6, 9, 10, 30}, 4),
+            expected,
+        )
+        logits[-1][0, 0] = float("nan")
+        with self.assertRaisesRegex(ValueError, "Nonfinite"):
+            f.choose_pack(inputs, rows, meta, logits, allowed, set(), 4)
+
+    def test_large_packs(self):
+        rows = [dict(kind="close", close=32768)] * 2 + [
+            dict(kind="close", close=10)
+        ] * 257
+        packs = list(f.packs(range(len(rows)), rows, 65536, 256))
+        self.assertEqual(
+            [(len(group), n) for group, n in packs], [(2, 65536), (256, 2560), (1, 10)]
+        )
 
     def test_completed_shard_reused(self):
         with TemporaryDirectory() as d:

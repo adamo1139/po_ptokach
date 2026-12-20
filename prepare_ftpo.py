@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 import hashlib
 import gzip
+import os
 from contextlib import closing, nullcontext
 import json
 from pathlib import Path
@@ -356,53 +357,80 @@ def positions(row):
     return [row["close"]]
 
 
-def choose(ids, row, meta, logits, allowed, restarts, k):
+def choose_pack(inputs, rows, meta, logits, allowed, restarts, k):
+    """Score each task in batches and transfer only the selected IDs once per pack."""
     import torch
 
-    kind = row["kind"]
-    close = meta["closing"]
-    pos = row["close"]
-    if ids[pos] != close or not torch.isfinite(logits).all():
-        raise ValueError("Invalid boundary or nonfinite logits")
-    if kind == "close":
-        # Ordinary alternatives compete against a demonstrated stop.
-        bad = allowed[logits[0, allowed].topk(k).indices].tolist()
-    elif kind == "continue":
-        # Highest premature close probability among real intermediate boundaries.
-        early = logits.float().log_softmax(-1)[:, close]
-        pos = row["mids"][int(early.argmax())]
-        bad = [close]
-    elif kind == "answer":
-        pos += 1
-        bad = [meta["opening"], close, meta["eos"]]
-        # Include a possible untagged restart only when it is a plausible
-        # continuation BOTH before and after the close. Never reject the label.
-        before, after = logits.topk(min(40, logits.shape[-1])).indices.tolist()
-        for token in after:
-            if token in restarts and token in before and token != ids[pos]:
-                bad.append(token)
-                break
-    else:
-        raise ValueError(kind)
-    good = int(ids[pos])
-    if good in bad or not bad or not 0 < pos < len(ids):
-        raise ValueError("Ambiguous preference")
-    return dict(
-        kind=kind,
-        offset=row["offset"],
-        prefix_length=pos,
-        chosen=good,
-        rejected=bad,
-        reasoning_tokens=row["reasoning_tokens"],
-    )
+    groups = {}
+    for i, (ids, row, scores) in enumerate(zip(inputs, rows, logits, strict=True)):
+        if ids[row["close"]] != meta["closing"] or len(scores) != len(positions(row)):
+            raise ValueError("Invalid decision boundary")
+        groups.setdefault((row["kind"], len(scores)), []).append(i)
+    results, checks, layout = [], [], []
+    for (kind, count), indices in groups.items():
+        scores = torch.cat([logits[i] for i in indices])
+        checks.append(torch.isfinite(scores).all())
+        if kind == "close":
+            subset = scores.index_select(1, allowed)
+            selected = allowed[subset.topk(k).indices]
+        elif kind == "continue":
+            # Compare normalized close probabilities at the candidate boundaries.
+            early = scores.float().log_softmax(-1)[:, meta["closing"]]
+            selected = early.reshape(-1, count).argmax(-1, keepdim=True)
+        elif kind == "answer":
+            selected = scores.topk(min(40, scores.shape[-1])).indices.reshape(
+                len(indices), -1
+            )
+        else:
+            raise ValueError(kind)
+        results.append(selected.flatten())
+        layout.append((kind, indices, selected.shape[1]))
+
+    values = torch.cat([torch.stack(checks).all().long().view(1), *results]).tolist()
+    if not values[0]:
+        raise ValueError("Nonfinite logits")
+    cursor = 1
+    records = [None] * len(rows)
+    for kind, indices, width in layout:
+        for i in indices:
+            chosen = values[cursor : cursor + width]
+            cursor += width
+            row, ids = rows[i], inputs[i]
+            pos = row["close"]
+            if kind == "close":
+                bad = chosen
+            elif kind == "continue":
+                pos = row["mids"][chosen[0]]
+                bad = [meta["closing"]]
+            else:
+                pos += 1
+                bad = [meta["opening"], meta["closing"], meta["eos"]]
+                before, after = chosen[: width // 2], chosen[width // 2 :]
+                # Only reject restarts plausible on both sides of the close.
+                for token in after:
+                    if token in restarts and token in before and token != ids[pos]:
+                        bad.append(token)
+                        break
+            good = int(ids[pos])
+            if good in bad or not bad or not 0 < pos < len(ids):
+                raise ValueError("Ambiguous preference")
+            records[i] = dict(
+                kind=kind,
+                offset=row["offset"],
+                prefix_length=pos,
+                chosen=good,
+                rejected=bad,
+                reasoning_tokens=row["reasoning_tokens"],
+            )
+    return records
 
 
-def packs(indices, rows, limit=16384):
+def packs(indices, rows, limit=16384, max_dialogs=32):
     batch = []
     size = 0
     for i in indices:
         n = max(positions(rows[i]))
-        if batch and (size + n > limit or len(batch) >= 32):
+        if batch and (size + n > limit or len(batch) >= max_dialogs):
             yield batch, size
             batch, size = [], 0
         batch.append(i)
@@ -433,10 +461,9 @@ def packed_logits(model, inputs, targets):
         for offset, ts in zip(cuts, targets, strict=True)
         for t in ts
     ]
+    keep = torch.tensor(keep, device=model.device)
     hidden = forward(model, batch)
-    return model.lm_head(
-        hidden.index_select(0, torch.tensor(keep, device=hidden.device))
-    ).split([len(t) for t in targets])
+    return model.lm_head(hidden.index_select(0, keep)).split([len(t) for t in targets])
 
 
 def resume_prefix(tmp, indices, rows, tokens):
@@ -522,6 +549,14 @@ def worker(rank, groups, path, model_dir, meta, device, k, work):
     indices = groups[rank]
     done = resume_prefix(tmp, indices, rows, tokens)
     lengths = [max(positions(rows[i])) for i in indices]
+    limit = int(os.getenv("FTPO_MINE_TOKENS", "65536")) if fast else 1
+    cap = int(os.getenv("FTPO_MINE_DIALOGS", "256")) if fast else 1
+    if min(limit, cap) < 1:
+        raise ValueError("Mining pack limits must be positive")
+    if rank == 0 and fast:
+        print(
+            f"Mining packs up to {limit:,} tokens and {cap} dialogs per GPU", flush=True
+        )
     if done:
         tqdm.write(f"{device} recovered {done} complete preferences")
     with (
@@ -537,7 +572,7 @@ def worker(rank, groups, path, model_dir, meta, device, k, work):
             mininterval=2,
         ) as bar,
     ):
-        for group, size in packs(indices[done:], rows, 16384 if fast else 1):
+        for group, size in packs(indices[done:], rows, limit, cap):
             inputs = [
                 tokens[rows[i]["offset"] : rows[i]["offset"] + rows[i]["length"]]
                 for i in group
@@ -549,12 +584,20 @@ def worker(rank, groups, path, model_dir, meta, device, k, work):
                 x = torch.tensor(inputs[0][:size].astype(np.int64), device=device)[None]
                 keep = torch.tensor(targets[0], device=device) - 1
                 logits = [model(x, use_cache=False, logits_to_keep=keep).logits[0]]
-            for i, ids, scores in zip(group, inputs, logits, strict=True):
-                record = choose(ids, rows[i], meta, scores, allowed, restarts, k)
+            records = choose_pack(
+                inputs, [rows[i] for i in group], meta, logits, allowed, restarts, k
+            )
+            del logits
+            for i, record in zip(group, records, strict=True):
                 print(json.dumps(dict(dialog=i, **record)), file=out)
             out.flush()
             done += len(group)
-            bar.set_postfix_str(f"{done}/{len(indices)} dialogs", refresh=False)
+            status = f"{done}/{len(indices)} dialogs, pack={size:,}"
+            if fast:
+                status += (
+                    f", peak={torch.cuda.max_memory_allocated(rank) / 2**30:.1f}GiB"
+                )
+            bar.set_postfix_str(status, refresh=False)
             bar.update(size)
     tmp.replace(part)
 
@@ -633,32 +676,38 @@ def mine(path, model_dir, device, k, workers):
     )
     work = path / (".mine-" + hashlib.sha256(key.encode()).hexdigest()[:20])
     work.mkdir(exist_ok=True)
-    # Import the original one-dialog miner's progress only for the same
-    # source manifest, GPU count and top-k. Leave its old files untouched.
+    # Import compatible worker prefixes only with matching source, GPU count and top-k.
     if device == "cuda":
         import shutil
 
-        old_key = (
-            checksum(path / "source.json")
-            + "f31931f485d1647f42d5c0c032910551fb9393e96669100e327443f36cee4ca0"
-            + f"-{workers}-{k}-{device}"
-        )
-        old = path / (".mine-" + hashlib.sha256(old_key.encode()).hexdigest()[:20])
-        for r in range(workers):
-            tmp = work / f"{r}.tmp"
-            if tmp.exists() or (work / f"{r}.jsonl").exists():
-                continue
-            for suffix in ("jsonl", "tmp"):
-                src = old / f"{r}.{suffix}"
-                if src.is_file():
-                    shutil.copyfile(src, tmp)
-                    break
+        for label, code_hash in (
+            (
+                "packed",
+                "3e732ba1465afb1214e86af371f6505687ea69c6e07fe7ec4db5ec3692237483",
+            ),
+            (
+                "sdpa",
+                "f31931f485d1647f42d5c0c032910551fb9393e96669100e327443f36cee4ca0",
+            ),
+        ):
+            old_key = (
+                checksum(path / "source.json") + code_hash + f"-{workers}-{k}-{device}"
+            )
+            old = path / (".mine-" + hashlib.sha256(old_key.encode()).hexdigest()[:20])
+            imported = 0
+            for r in range(workers):
+                tmp = work / f"{r}.tmp"
+                if tmp.exists() or (work / f"{r}.jsonl").exists():
+                    continue
+                for suffix in ("jsonl", "tmp"):
+                    src = old / f"{r}.{suffix}"
+                    if src.is_file():
+                        shutil.copyfile(src, tmp)
+                        imported += tmp.read_bytes().count(b"\n")
+                        break
+            if imported:
+                print(f"Imported {imported:,} completed {label} records", flush=True)
         meta["backend"] = "flash_attention_2+triton"
-        meta["previous_sdpa_records"] = sum(
-            f.read_bytes().count(b"\n")
-            for f in old.glob("*")
-            if f.suffix in (".tmp", ".jsonl")
-        )
     args = (groups, path, model_dir, meta, device, k, work)
     if workers > 1:
         torch.multiprocessing.spawn(worker, args=args, nprocs=workers)

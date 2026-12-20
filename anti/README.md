@@ -253,3 +253,17 @@ order. The 2,000 held-out dialogs stay separate. Batches of 127 or 128
 records give 587 updates per epoch and 1,761 total. LR warms up once over
 176 updates to 1.5e-5 and stays constant. Only the final merged model and
 adapter are saved in `runs/ftpo-en-77k-3ep`. Mining supports resume.
+
+### GPU mining throughput
+
+The miner defaults to 65,536 packed prefix tokens and 256 dialogs per GPU.
+Attention and convolution reset at every dialog. A single dialog stays whole
+even if it exceeds the pack budget. These caps only affect mining.
+The progress bar shows tokens per second, the latest pack size and peak
+PyTorch allocations per device. Long prefixes are scheduled first.
+
+To reduce the pack budget on rigga, stop the old miner and run
+`FTPO_MINE_TOKENS=32768 bash ftpo_77k.sh`. Keep the GPU count and dataset
+unchanged to reuse completed worker records. The miner imports existing
+prefixes from the previous 16K miner and validates them before continuing.
+Larger packs can change BF16 rounding and the ordering of tied candidates.
