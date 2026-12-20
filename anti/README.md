@@ -104,3 +104,46 @@ ANTIDOOM=1 bash evaluation/rigga.sh gpqa
 Inspect `eval/results/anti-before-20000.json` and `eval/results/anti-after-20000.json`
 alongside accuracy, invalid answers and truncations. Compare GPQA using
 the same forced closure policy and token budget on both checkpoints.
+
+## Fresh Step FTPO dataset
+
+From the trainer checkout on machina, run:
+
+```bash
+source ../.venv/bin/activate
+python -u prepare_ftpo.py
+```
+
+This is a separate dataset for learning when to end reasoning. It does
+not start AntiDoom or train adapters. The existing loop trainer expects
+one rejected token and would need a reader and loss changes for this format.
+
+The script verifies the two local SFT datasets, skips all their sampled
+shards at the pinned Step revision, and compares exact token hashes for
+whole conversations, first user messages and individual reasoning traces
+against both runs and newly accepted examples. This cannot detect paraphrases.
+It streams until it finds 20,000 complete conversations of at most 32,768
+tokens with reasoning on every assistant turn. It keeps earlier tools and
+turns in context and targets the last text reply. A punctuation boundary
+with at least 16 reasoning tokens on either side is required.
+
+The default local merge is `../pica-merge/loopy-pica-1.7B-SFT-v2`.
+Use `--stage collect` for CPU preparation alone. Use `--stage mine` after
+collection or to restart interrupted mining without downloading again.
+Mining runs one frozen BF16 forward per conversation on CUDA by default.
+Use `--dialogs 20 --out data/ftpo-pilot` for a small independent test.
+
+In `data/ftpo-fresh`, read `tokens.bin` as little-endian uint32.
+For each record in `pairs.jsonl`, the input is
+`tokens[offset:offset+prefix_length]` and the target is the next token.
+A row contains one chosen ID and a list of rejected IDs. Keep records
+with the same dialog ID together when splitting. The defaults produce
+
+- 20,000 close decisions preferring `</think>` over four highest-scoring
+  ordinary v2 continuations. These are mined alternatives, not observed loops.
+- 20,000 continue decisions preferring the recorded next token over a premature close.
+- 10,000 answer decisions preferring the first answer token over reopening
+  `<think>`. This does not cover untagged reasoning after closure.
+
+The final manifest records the source revision, shard lists, hashes, and
+counts. The source terms described in DATASET.md apply.
