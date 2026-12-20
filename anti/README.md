@@ -176,11 +176,13 @@ prefixes. The trainer validates hashes, unique IDs and disjoint splits.
 
 The filter rejects Han and several other scripts throughout each conversation,
 including tools and code. OpenLID-v3 must identify English with a score of
-at least 0.60 for every prose chunk of up to 128 words, split by message and
-reasoning boundaries. Short ambiguous spans and undecodable rejected tokens
-are excluded. This conservative heuristic can lose English code, math, and
-short answers, and can miss brief foreign phrases in English text.
-The selected subset is not representative of the original length distribution.
+at least 0.60 separately for each complete prose message, reasoning trace,
+and final answer. This gives math and code passages their surrounding context
+while keeping a long English trace from outweighing a non-English user turn.
+Short ambiguous spans and undecodable rejected tokens are excluded.
+The classifier can still miss short foreign phrases within English prose.
+The trainer checks the selection version to prevent using the previous
+chunk-based index. The split uses a deterministic shuffle of eligible IDs.
 To reproduce the index on machina with fasttext 0.9.3 and regex installed,
 run `TOKENIZERS_PARALLELISM=false python ftpo_english.py --out /tmp/selection.json`.
 The training environment does not need the language model or fasttext.
@@ -193,11 +195,11 @@ bash train_ftpo.sh --smoke && bash train_ftpo.sh
 
 The smoke test checks two updates on the longest training prefixes and
 discards them. The real run starts fresh from the pinned SFT v2 weights.
-There are 7,640 unique training examples, with 2,000 more reserved for
-future evaluation. One epoch uses 80 batches of 64 and 40 of 63, with no
+There are 12,440 unique training examples, with 2,000 more reserved for
+future evaluation. One epoch uses 155 batches of 64 and 40 of 63, with no
 oversampling, truncation or duplicate padding. FTPO averages over rejected
 tokens within each record. The 8-GPU DDP trainer uses LoRA rank 128, alpha 64,
-BF16 autocast, frozen adapter-disabled reference scores, a 12-step warmup
+BF16 autocast, frozen adapter-disabled reference scores, a 20-step warmup
 to 1.5e-5, then constant LR, AdamW with zero weight decay and clipping at 1.
 The training win rate is diagnostic only. W&B project is `loopy pica`.
 The merged model and separate adapter go to `runs/ftpo-english`.

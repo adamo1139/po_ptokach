@@ -21,6 +21,26 @@ class EnglishTest(unittest.TestCase):
         m.predict.return_value = ([[EN]] * 3, [[0.9], [0.3], [0.99]])
         self.assertEqual(classify(text, m), "low_confidence")
 
+    def test_whole_turn_detection(self):
+        model = Mock()
+        trace = " ".join(["Use the formula for velocity"] * 400)
+        question = "Calculate velocity given distance and time"
+        answer = "The velocity is ten meters per second"
+        text = (
+            f"<|im_start|>user\n{question}<|im_end|>\n"
+            f"<|im_start|>assistant\n<think>{trace}</think>{answer}<|im_end|>"
+        )
+        model.predict.return_value = ([[EN]] * 3, [[0.95]] * 3)
+        self.assertEqual(classify(text, model), "english")
+        model.predict.assert_called_once_with([question, trace, answer])
+        model.predict.reset_mock()
+        for marker in (question, trace, answer):
+            self.assertEqual(
+                classify(text.replace(marker, marker + " 数据"), model),
+                "non_english_script",
+            )
+        model.predict.assert_not_called()
+
     def test_no_padding_or_oversampling(self):
         ids = list(range(129))
         rows = [dict(prefix_length=n) for n in [200, 24000, 3000] * 43]

@@ -26,7 +26,8 @@ def selection(data, path):
     s = json.loads(path.read_text())
     manifest = json.loads((data / "manifest.json").read_text())
     if (
-        s["format"] != "ftpo_english_v1"
+        s["format"] != "ftpo_english_v2"
+        or s["unit"] != "message_or_reasoning_span"
         or manifest["format"] != "ftpo_closure_v2"
         or s["sha256"] != manifest["sha256"]
         or manifest["model_sha256"] != WEIGHTS

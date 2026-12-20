@@ -29,7 +29,7 @@ def classify(text, model):
     # Check raw text first, including quoted strings, code, tools and prior turns.
     if NON_EN.search(text):
         return "non_english_script"
-    chunks = []
+    messages = []
     for span in SPLIT.split(text):
         words = WORDS.findall(span)
         if not words:
@@ -39,15 +39,12 @@ def classify(text, model):
             if any(len(w) > 1 for w in words):
                 return "short_or_uncertain"
             continue
-        # Distribute the remainder so no tiny trailing fragments are scored.
-        groups = (len(words) + 127) // 128
-        chunks.extend(
-            " ".join(words[j * len(words) // groups : (j + 1) * len(words) // groups])
-            for j in range(groups)
-        )
-    if not chunks:
+        # Classify each complete message, reasoning trace and final answer once.
+        # Neither adjacent messages nor the rest of the dialog vote on its label.
+        messages.append(" ".join(words))
+    if not messages:
         return "no_prose"
-    labels, scores = model.predict(chunks)
+    labels, scores = model.predict(messages)
     if any(label[0] != EN for label in labels):
         return "non_english_or_mixed"
     if any(score[0] < 0.60 for score in scores):
@@ -101,7 +98,8 @@ def save(args, eligible, counts):
     if len(indices) <= 2000:
         raise ValueError("Too few English records")
     selection = dict(
-        format="ftpo_english_v1",
+        format="ftpo_english_v2",
+        unit="message_or_reasoning_span",
         sha256=meta["sha256"],
         language_model=LID_REV,
         threshold=0.6,
@@ -132,7 +130,7 @@ def main():
         type=Path,
         default=Path("../pica-merge/loopy-pica-1.7B-SFT-v2/tokenizer.json"),
     )
-    parser.add_argument("--out", type=Path, default=Path("data/ftpo-english.json"))
+    parser.add_argument("--out", type=Path, default=Path("data/ftpo-english-v2.json"))
     parser.add_argument("--audit-only", action="store_true")
     args = parser.parse_args()
     audit(args.data, args.tokenizer)
