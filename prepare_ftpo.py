@@ -271,6 +271,24 @@ def collect(
         used = list(dict.fromkeys(used))
         for row in rows:
             del row["digest"]
+    write_candidates(
+        path,
+        args.model,
+        manifests,
+        excluded,
+        used,
+        rows,
+        offset,
+        tags,
+        rejected,
+        screening,
+        rng,
+    )
+
+
+def write_candidates(
+    path, model, manifests, excluded, used, rows, offset, tags, rejected, screening, rng
+):
     rng.shuffle(rows)
     assign(rows)
     with (path / "dialogs.jsonl").open("w") as out:
@@ -286,8 +304,8 @@ def collect(
         excluded_datasets=[m["sha256"]["tokens.bin"] for m in manifests],
         model="RockTheBoat/loopy-pica-1.7B-SFT-v2",
         model_sha256=WEIGHTS,
-        tokenizer_sha256=checksum(args.model / "tokenizer.json"),
-        template_sha256=checksum(args.model / "chat_template.jinja"),
+        tokenizer_sha256=checksum(model / "tokenizer.json"),
+        template_sha256=checksum(model / "chat_template.jinja"),
         dialogs=len(rows),
         tokens=offset,
         context=CTX,

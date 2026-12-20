@@ -1,4 +1,4 @@
-"""One pass over an English-only selection of mined FTPO preferences."""
+"""Train on an English-only selection of mined FTPO preferences."""
 
 import argparse
 from contextlib import nullcontext
@@ -6,6 +6,7 @@ from datetime import timedelta
 import json
 import math
 import os
+import random
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import torch
@@ -46,14 +47,23 @@ def selection(data, path):
     return s
 
 
-def batches(indices, world, rank):
+def batches(indices, world, rank, batch_size=BATCH):
     # Rebalance a short final batch so every rank has work. Never pad with repeats.
-    n = math.ceil(len(indices) / BATCH)
-    if len(indices) < world or world > BATCH:
+    n = math.ceil(len(indices) / batch_size)
+    if len(indices) < world or len(indices) // n < world:
         raise ValueError("Too few records per rank")
     for step in range(n):
         group = indices[step * len(indices) // n : (step + 1) * len(indices) // n]
         yield group[rank::world], len(group)
+
+
+def epoch_batches(indices, world, rank, batch_size, epochs):
+    for epoch in range(epochs):
+        order = indices.copy()
+        if epoch:
+            random.Random(3407 + epoch).shuffle(order)
+        for group, n in batches(order, world, rank, batch_size):
+            yield epoch + 1, group, n
 
 
 def microbatches(ids, rows):
@@ -117,7 +127,11 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--global-batch", type=int, default=BATCH)
     args = parser.parse_args()
+    if min(args.epochs, args.global_batch) < 1:
+        parser.error("Epochs and global batch must be positive")
     if args.out.exists() and not args.smoke:
         raise FileExistsError(args.out)
     s = selection(args.data, args.selection)
@@ -129,7 +143,7 @@ def main():
     indices = s["train"]
     if args.smoke:
         indices = sorted(indices, key=lambda i: rows[i]["prefix_length"], reverse=True)[
-            : 2 * BATCH
+            : 2 * args.global_batch
         ]
     rank = int(os.environ["LOCAL_RANK"])
     device = torch.device("cuda", rank)
@@ -163,18 +177,19 @@ def main():
     )
     params = [p for p in plain.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=LR, weight_decay=0)
-    steps = math.ceil(len(indices) / BATCH)
+    epochs = 1 if args.smoke else args.epochs
+    steps = math.ceil(len(indices) / args.global_batch) * epochs
     report = dict(
         dataset=s["sha256"],
         selection=checksum(args.selection),
         train=len(indices),
         held_out=len(s["holdout"]),
         steps=steps,
-        global_batch=BATCH,
+        global_batch=args.global_batch,
         lr=LR,
         rank=128,
         revision=args.revision,
-        epochs=1,
+        epochs=epochs,
     )
     run = None
     if rank == 0:
@@ -183,8 +198,13 @@ def main():
             import wandb
 
             run = wandb.init(project="loopy pica", job_type="ftpo", config=report)
-    for step, (local, n) in enumerate(
-        tqdm(batches(indices, world, rank), total=steps, disable=rank != 0), 1
+    for step, (epoch, local, n) in enumerate(
+        tqdm(
+            epoch_batches(indices, world, rank, args.global_batch, epochs),
+            total=steps,
+            disable=rank != 0,
+        ),
+        1,
     ):
         opt.zero_grad(set_to_none=True)
         metrics = torch.zeros(2, device=device)
@@ -209,12 +229,13 @@ def main():
         if rank == 0:
             loss, win = (metrics / n).tolist()
             print(
-                f"{step}/{steps} loss={loss:.5f} win={win:.3f} grad={norm.item():.4f}",
+                f"epoch={epoch}/{epochs} {step}/{steps} loss={loss:.5f} win={win:.3f} grad={norm.item():.4f}",
                 flush=True,
             )
             if run is not None:
                 run.log(
-                    dict(loss=loss, win=win, grad_norm=norm.item(), lr=lr), step=step
+                    dict(epoch=epoch, loss=loss, win=win, grad_norm=norm.item(), lr=lr),
+                    step=step,
                 )
     if args.smoke:
         if not any(bool(m.b.weight.count_nonzero()) for _, _, m in plain.adapters):

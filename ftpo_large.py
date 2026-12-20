@@ -76,9 +76,13 @@ def screen_setup(tokenizer):
     _lid = fasttext.load_model(
         hf_hub_download("HPLT/OpenLID-v3", "openlid-v3.bin", revision=LID_REV)
     )
+    return screening_metadata(_tokenizer)
+
+
+def screening_metadata(tok):
     excluded = []
-    for i in sorted(_tokenizer.get_vocab().values()):
-        text = _tokenizer.decode([i], skip_special_tokens=False)
+    for i in sorted(tok.get_vocab().values()):
+        text = tok.decode([i], skip_special_tokens=False)
         if NON_EN.search(text) or "\ufffd" in text:
             excluded.append(i)
     return dict(
@@ -168,7 +172,7 @@ def checkpoint(path, name, rows, rejected, out, identity):
     tmp.replace(path / f"{len(list(path.glob('*.progress'))):04d}.progress")
 
 
-def restore(path, order, seen, tags, header, identity):
+def restore(path, order, seen, tags, header, identity, readonly=False):
     rows, used, rejected = [], [], Counter()
     end = 0
     for p in sorted(path.glob("*.progress")):
@@ -180,6 +184,17 @@ def restore(path, order, seen, tags, header, identity):
         ):
             raise ValueError("Collection settings changed since last run")
         used.append(data["name"])
+        if readonly:
+            for row in data["rows"]:
+                if (
+                    row["offset"] * 4 != end
+                    or row["shard"] != data["name"]
+                    or not 0 < row["length"] <= 32768
+                ):
+                    raise ValueError(f"Bad dialog offset or shard in {p}")
+                end += row["length"] * 4
+            if end != data["end"]:
+                raise ValueError(f"Bad journal end in {p}")
         rows.extend(data["rows"])
         rejected.update(data["rejected"])
         end = data["end"]
@@ -193,19 +208,23 @@ def restore(path, order, seen, tags, header, identity):
             if digest(ids).hex() != row["digest"]:
                 raise ValueError("Damaged partial collection")
             index_dialog(ids, seen, tags, header)
-    with (path / "tokens.bin").open("ab") as f:
-        f.truncate(end)
+    if readonly:
+        if (path / "tokens.bin").stat().st_size != end:
+            raise ValueError("Token file size differs from completed journals")
+    else:
+        with (path / "tokens.bin").open("ab") as f:
+            f.truncate(end)
     return rows, used, rejected, end // 4
 
 
 def split(rows, train=TRAIN, held=HELD):
-    if len(rows) != train + held or train % 5 or held % 5:
+    if len(rows) != train + held or held % 5 or train <= 0:
         raise ValueError("Expected complete groups of five")
     rng = random.Random(3407)
     training, holdout = [], []
     for kind, count in Counter(MIX).items():
         ids = [i for i, r in enumerate(rows) if r["kind"] == kind]
-        if len(ids) != len(rows) // 5 * count:
+        if len(ids) != len(rows) // 5 * count + MIX[: len(rows) % 5].count(kind):
             raise ValueError("Wrong task mix")
         rng.shuffle(ids)
         n = held // 5 * count
@@ -237,14 +256,16 @@ def finalize(path, tokenizer):
     if any(blocked.intersection(r["rejected"]) for r in records):
         raise ValueError("Invalid negative token")
     with (path / "dialogs.jsonl").open() as f:
-        train, held = split([json.loads(line) for line in f])
+        train, held = split(
+            [json.loads(line) for line in f], train=meta["dialogs"] - HELD
+        )
     selection = dict(
         format="ftpo_english_v2",
         unit=meta["unit"],
         sha256=meta["sha256"],
         language_model=LID_REV,
         threshold=0.6,
-        counts={"english": TOTAL},
+        counts={"english": meta["dialogs"]},
         train=train,
         holdout=held,
     )
@@ -257,4 +278,4 @@ def finalize(path, tokenizer):
 if __name__ == "__main__":
     import sys
 
-    finalize(ROOT, Path(sys.argv[1]))
+    finalize(Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT, Path(sys.argv[1]))

@@ -238,3 +238,18 @@ uses 60,000 close, 60,000 continue and 30,000 answer records, with a separate
 including 234 warmup steps. The pilot hyperparameters and SFT v2 base stay
 the same. Training saves the merged model and adapter to `runs/ftpo-en-150k`
 at completion. Only collection and mining support resume.
+
+## Recover the 77,018 English dialogs on rigga
+
+Run `bash ftpo_77k.sh` from the trainer directory with all eight GPUs free.
+It checks the 132 journals in `data/ftpo-en-150k.partial` and copies their
+token file to `data/ftpo-en-77k`. Keep enough NVMe space for that copy and
+the final model. The launcher mines preferences once with SFT v2, audits
+the pairs, runs a two-update smoke test, then trains from SFT v2.
+Use `bash ftpo_77k.sh train` to run training alone after mining.
+
+Each of three epochs visits 75,018 training records once in a different
+order. The 2,000 held-out dialogs stay separate. Batches of 127 or 128
+records give 587 updates per epoch and 1,761 total. LR warms up once over
+176 updates to 1.5e-5 and stays constant. Only the final merged model and
+adapter are saved in `runs/ftpo-en-77k-3ep`. Mining supports resume.

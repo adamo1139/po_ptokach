@@ -6,7 +6,7 @@ import gzip
 import numpy as np
 import ftpo_large as large
 from prepare_ftpo import MIX, digest
-from train_ftpo import batches
+from train_ftpo import batches, epoch_batches
 
 
 class LargeTest(unittest.TestCase):
@@ -30,6 +30,28 @@ class LargeTest(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             large.split(rows[:-1])
+
+    def test_recovered_three_epochs(self):
+        rows = [dict(kind=MIX[i % 5]) for i in range(77018)]
+        train, held = large.split(rows, train=75018)
+        self.assertEqual(len(train), 75018)
+        self.assertEqual(len(held), 2000)
+        self.assertTrue(set(train).isdisjoint(held))
+        orders = [[], [], []]
+        streams = [epoch_batches(train, 8, r, 128, 3) for r in range(8)]
+        steps = Counter()
+        for ranks in zip(*streams, strict=True):
+            epoch, _, n = ranks[0]
+            self.assertIn(n, (127, 128))
+            self.assertEqual(sum(len(ids) for _, ids, _ in ranks), n)
+            steps[epoch] += 1
+            for e, ids, total in ranks:
+                self.assertEqual((e, total), (epoch, n))
+                orders[e - 1].extend(ids)
+        self.assertEqual(steps, {1: 587, 2: 587, 3: 587})
+        for order in orders:
+            self.assertEqual(sorted(order), sorted(train))
+        self.assertEqual(len({tuple(order) for order in orders}), 3)
 
     def test_fallback_cache(self):
         with TemporaryDirectory() as d:
