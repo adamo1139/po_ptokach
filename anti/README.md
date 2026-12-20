@@ -206,23 +206,26 @@ The merged model and separate adapter go to `runs/ftpo-english`.
 
 ## 150,000 English training conversations
 
-On machina run `bash ftpo_150k.sh collect` in the repository root.
-This uses the local SFT datasets, the original 50K candidate files, the
-SFT v2 tokenizer, tokenizers 1.0, and the same OpenLID filter as the pilot.
-It streams the remaining 66 Step shards. Each completed shard has a journal
-in `data/ftpo-en-150k.partial`. Repeat the command to resume.
+Run from the trainer checkout on rigga. Collection activates `.venv-train`,
+uses the pinned SFT v2 tokenizer and installs missing CPU wheels in isolated
+directories on NVMe. It checks the two SFT datasets and original FTPO pilot
+locally and downloads missing exclusion files from the Hub.
 
-Collection requires 152,000 conversations. If there are too few fresh first
-prompts, the strict command stops with the actual count. The optional
-`bash ftpo_150k.sh collect-more` resumes and makes a second pass that permits
-first prompts from previous datasets only after exhausting new prompts.
-The new set still has distinct first prompts, excludes previously indexed
-conversations and reasoning traces, and keeps previously seen prompts out of
-the holdout. The manifest reports the number of such prompts. Neither mode
-pads a shortfall or samples from previously used shards.
+```bash
+bash ftpo_150k.sh collect
+```
 
-Transfer the completed `data/ftpo-en-150k/` to the same relative path on rigga.
-With the GPUs free run
+The collector streams the remaining 66 Step shards and applies the pilot
+English filter before mining. Each completed shard has a journal in
+`data/ftpo-en-150k.partial`. Repeat the command to resume. After exhausting
+new first prompts, collection automatically fills the remaining slots from
+compressed local candidates with previously seen first prompts and fresh
+reasoning. The 152,000 conversations have distinct first prompts within this
+dataset. Previously indexed conversations and reasoning traces remain
+excluded. The holdout requires fresh prompts. If both pools run out the
+collector reports the actual count and stops without repeating samples.
+
+With GPUs free, run
 
 ```bash
 bash ftpo_150k.sh mine && bash ftpo_150k.sh smoke && bash ftpo_150k.sh train

@@ -2,6 +2,7 @@
 
 from collections import Counter
 import json
+import gzip
 from pathlib import Path
 import random
 import numpy as np
@@ -15,6 +16,54 @@ HELD = 2_000
 TOTAL = TRAIN + HELD
 ROOT = Path("data/ftpo-en-150k")
 PILOT = Path("data/ftpo-50k")
+
+
+def ensure_inputs():
+    """Fetch only missing exclusion files. Identify the continuation by token hash."""
+    from huggingface_hub import HfApi, snapshot_download
+
+    sft = ("manifest.json", "tokens.bin", "loss_types.bin", "starts.bin")
+    for path, repo, files in (
+        (Path("data/2b-tools"), "RockTheBoat/po_ptokach_2b", sft),
+        (Path("data/500m-fresh-32k"), None, sft),
+        (
+            PILOT,
+            "RockTheBoat/po_ptokach_ftpo_50k",
+            ("source.json", "dialogs.jsonl", "tokens.bin"),
+        ),
+    ):
+        missing = [n for n in files if not (path / n).is_file()]
+        if not missing:
+            continue
+        revision = None
+        if repo is None:
+            expected = (
+                "aa682587f09df225652a95f09ccb89fd1d1ea95d744e586110b8411f21b32c31"
+            )
+            api = HfApi()
+            for item in api.list_datasets(author="RockTheBoat", search="po_ptokach"):
+                info = api.dataset_info(item.id, files_metadata=True)
+                if any(
+                    f.rfilename == "tokens.bin" and f.lfs and f.lfs.sha256 == expected
+                    for f in info.siblings
+                ):
+                    repo, revision = info.id, info.sha
+                    break
+            if repo is None:
+                raise FileNotFoundError(
+                    f"Cannot locate the original 500M dataset on the Hub. Missing {path}: {missing}"
+                )
+        print(f"Restoring {missing} from {repo}", flush=True)
+        snapshot_download(
+            repo,
+            repo_type="dataset",
+            revision=revision,
+            local_dir=path,
+            allow_patterns=missing,
+        )
+        for name in missing:
+            if not (path / name).is_file():
+                raise FileNotFoundError(path / name)
 
 
 def screen_setup(tokenizer):
@@ -81,6 +130,25 @@ def index_pilot(meta, seen, tags, header, prompts):
             row = json.loads(line)
             a = row["offset"]
             index_dialog(tokens[a : a + row["length"]], seen, tags, header, prompts)
+
+
+def defer(stream, ids, mask):
+    stream.write(len(ids).to_bytes(4, "little"))
+    stream.write(ids)
+    stream.write(mask)
+
+
+def deferred(path):
+    with gzip.open(path, "rb") as stream:
+        while header := stream.read(4):
+            n = int.from_bytes(header, "little")
+            data = stream.read(n * 5)
+            if len(header) != 4 or not 0 < n <= 32768 or len(data) != n * 5:
+                raise ValueError(f"Damaged fallback record in {path}")
+            yield (
+                np.frombuffer(data, dtype="<u4", count=n),
+                np.frombuffer(data, dtype="u1", offset=n * 4),
+            )
 
 
 def checkpoint(path, name, rows, rejected, out, identity):

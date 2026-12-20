@@ -3,6 +3,8 @@
 import argparse
 from collections import Counter
 import hashlib
+import gzip
+from contextlib import closing, nullcontext
 import json
 from pathlib import Path
 import random
@@ -105,6 +107,30 @@ def decisions(ids, tags, punctuation, rng):
     )
 
 
+def encoded_shard(open_shard, name, args, tok, engine, pool, rejected):
+    if pool is not None:
+        from ftpo_large import screened
+    with open_shard(name) as stream:
+        for batch in batches(
+            stream, random.Random(f"{SEED}/{name}"), 1.0, args.batch_size
+        ):
+            valid = [
+                m
+                for m in batch
+                if m[-1]["role"] == "assistant"
+                and isinstance(m[-1].get("content"), str)
+                and m[-1]["content"].strip()
+                and not m[-1].get("tool_calls")
+            ]
+            rejected["no_final_text"] += len(batch) - len(valid)
+            if not valid:
+                continue
+            encoded = encode_batch(tok, engine, valid)
+            if pool is not None:
+                encoded = screened(encoded, pool, rejected)
+            yield from encoded
+
+
 def collect(
     args,
     path,
@@ -145,8 +171,7 @@ def collect(
 
         header = engine.encode("<|im_start|>user", add_special_tokens=False).ids
         large.index_pilot(manifests[-1], seen, tags, header, prior_prompts)
-        if getattr(args, "allow_prior_prompts", False):
-            order = order + order
+        order = order + order
         identity = [
             args.dialogs,
             checksum(args.model / "tokenizer.json"),
@@ -174,65 +199,56 @@ def collect(
                 )
             used.append(name)
             bar.set_postfix_str(name)
-            with open_shard(name) as stream:
-                for batch in batches(
-                    stream, random.Random(f"{SEED}/{name}"), 1.0, args.batch_size
-                ):
-                    valid = [
-                        m
-                        for m in batch
-                        if m[-1]["role"] == "assistant"
-                        and isinstance(m[-1].get("content"), str)
-                        and m[-1]["content"].strip()
-                        and not m[-1].get("tool_calls")
-                    ]
-                    rejected["no_final_text"] += len(batch) - len(valid)
-                    if not valid:
+            encoded = encoded_shard(open_shard, name, args, tok, engine, pool, rejected)
+            cache = nullcontext()
+            if pool is not None:
+                reserve_path = path / f"{(len(used) - 1) % fresh_count:04d}.reserve.gz"
+                if fallback:
+                    if reserve_path.exists():
+                        encoded = large.deferred(reserve_path)
+                else:
+                    cache = gzip.open(reserve_path, "wb", compresslevel=1)
+            with cache as reserve, closing(encoded):
+                for ids, mask in encoded:
+                    if not complete(ids, mask, tags):
+                        rejected["oversize_or_incomplete"] += 1
                         continue
-                    encoded = encode_batch(tok, engine, valid)
-                    if pool is not None:
-                        encoded = large.screened(encoded, pool, rejected)
-                    for ids, mask in encoded:
-                        if not complete(ids, mask, tags):
-                            rejected["oversize_or_incomplete"] += 1
-                            continue
-                        prompt = first_user(ids, mask)
-                        key = digest(ids)
-                        if prompt is None or prompt in seen or key in seen:
-                            rejected["duplicate_or_no_user"] += 1
-                            continue
-                        if prompt in prior_prompts and not fallback:
-                            rejected["prior_prompt"] += 1
-                            continue
-                        reasoning = traces(ids, mask)
-                        if not reasoning.isdisjoint(seen):
-                            rejected["duplicate_trace"] += 1
-                            continue
-                        positions = decisions(ids, tags, punctuation, rng)
-                        if not positions:
-                            rejected["no_intermediate_boundary"] += 1
-                            continue
-                        mids, close, reasoning_tokens = positions
-                        seen.update((prompt, key))
-                        seen.update(reasoning)
-                        rows.append(
-                            dict(
-                                offset=offset,
-                                length=len(ids),
-                                mids=mids,
-                                reasoning_tokens=reasoning_tokens,
-                                close=close,
-                                shard=name,
-                            )
+                    prompt = first_user(ids, mask)
+                    key = digest(ids)
+                    if prompt is None or prompt in seen or key in seen:
+                        rejected["duplicate_or_no_user"] += 1
+                        continue
+                    reasoning = traces(ids, mask)
+                    if not reasoning.isdisjoint(seen):
+                        rejected["duplicate_trace"] += 1
+                        continue
+                    if prompt in prior_prompts and not fallback:
+                        large.defer(reserve, ids, mask)
+                        rejected["deferred_prior_prompt"] += 1
+                        continue
+                    positions = decisions(ids, tags, punctuation, rng)
+                    if not positions:
+                        rejected["no_intermediate_boundary"] += 1
+                        continue
+                    mids, close, reasoning_tokens = positions
+                    seen.update((prompt, key))
+                    seen.update(reasoning)
+                    rows.append(
+                        dict(
+                            offset=offset,
+                            length=len(ids),
+                            mids=mids,
+                            reasoning_tokens=reasoning_tokens,
+                            close=close,
+                            shard=name,
                         )
-                        if pool is not None:
-                            rows[-1]["digest"] = key.hex()
-                            rows[-1]["prior_prompt"] = prompt in prior_prompts
-                        out.write(ids)
-                        offset += len(ids)
-                        bar.update()
-                        if len(rows) == args.dialogs:
-                            break
+                    )
+                    if pool is not None:
+                        rows[-1]["digest"] = key.hex()
+                        rows[-1]["prior_prompt"] = prompt in prior_prompts
+                    out.write(ids)
+                    offset += len(ids)
+                    bar.update()
                     if len(rows) == args.dialogs:
                         break
             if pool is not None:
@@ -240,7 +256,7 @@ def collect(
                     path, name, rows[start:], rejected - before, out, identity
                 )
                 tqdm.write(
-                    f"{len(used)}/{len(order)} shards, {len(rows):,} eligible English dialogs"
+                    f"{'Fallback' if fallback else 'Fresh'} {(len(used) - 1) % fresh_count + 1}/{fresh_count} shards, {len(rows):,} eligible English dialogs"
                 )
             if len(rows) == args.dialogs:
                 break
@@ -654,10 +670,7 @@ def main():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--stage", choices=["all", "collect", "mine"], default="all")
     parser.add_argument("--english-150k", action="store_true")
-    parser.add_argument("--allow-prior-prompts", action="store_true")
     args = parser.parse_args()
-    if args.allow_prior_prompts and not args.english_150k:
-        parser.error("--allow-prior-prompts requires --english-150k")
     if args.english_150k:
         import ftpo_large as large
 
@@ -722,6 +735,8 @@ def main():
                     screening,
                     prior_prompts,
                 )
+            for reserve in work.glob("*.reserve.gz"):
+                reserve.unlink()
             work.rename(args.out)
             for journal in args.out.glob("*.progress"):
                 journal.unlink()

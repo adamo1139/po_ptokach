@@ -2,6 +2,7 @@ from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+import gzip
 import numpy as np
 import ftpo_large as large
 from prepare_ftpo import MIX, digest
@@ -29,6 +30,18 @@ class LargeTest(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             large.split(rows[:-1])
+
+    def test_fallback_cache(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "0.reserve.gz"
+            ids = np.arange(32768, dtype="<u4")
+            mask = (ids % 3).astype("u1")
+            with gzip.open(path, "wb") as stream:
+                large.defer(stream, ids, mask)
+                large.defer(stream, ids[:8], mask[:8])
+            for (x, m), n in zip(large.deferred(path), [32768, 8], strict=True):
+                np.testing.assert_array_equal(x, ids[:n])
+                np.testing.assert_array_equal(m, mask[:n])
 
     def test_resume(self):
         tags = (0, 1, 2, 3, 4)
