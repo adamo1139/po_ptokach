@@ -111,39 +111,52 @@ From the trainer checkout on machina, run:
 
 ```bash
 source ../.venv/bin/activate
-python -u prepare_ftpo.py
+python -u prepare_ftpo.py --stage collect
 ```
 
-This is a separate dataset for learning when to end reasoning. It does
-not start AntiDoom or train adapters. The existing loop trainer expects
-one rejected token and would need a reader and loss changes for this format.
+The default target is 50,000 conversations for exactly 50,000 preference
+records. The collection needs the existing local v2 merge and both previous
+SFT datasets. It verifies checksums, skips all previously sampled shards
+at the pinned Step revision, and compares exact token hashes for whole
+conversations, first user messages and individual reasoning traces against
+both runs and newly accepted examples. This cannot detect paraphrases.
+Keep the original source terms in DATASET.md in mind.
 
-The script verifies the two local SFT datasets, skips all their sampled
-shards at the pinned Step revision, and compares exact token hashes for
-whole conversations, first user messages and individual reasoning traces
-against both runs and newly accepted examples. This cannot detect paraphrases.
-It streams until it finds 20,000 complete conversations of at most 32,768
-tokens with reasoning on every assistant turn. It keeps earlier tools and
-turns in context and targets the last text reply. A punctuation boundary
-with at least 16 reasoning tokens on either side is required.
+All conversations are complete, include reasoning in every assistant
+turn and fit in 32,768 tokens. The final assistant text response supplies
+one decision per conversation. Previous turns and tools stay in context.
+Each final trace needs a punctuation boundary at least 16 tokens from
+both ends. The collector sorts by final trace length and randomly assigns
+the same mix in each consecutive group of five. This matches the length
+distributions across tasks without reusing conversations.
 
-The default local merge is `../pica-merge/loopy-pica-1.7B-SFT-v2`.
-Use `--stage collect` for CPU preparation alone. Use `--stage mine` after
-collection or to restart interrupted mining without downloading again.
-Mining runs one frozen BF16 forward per conversation on CUDA by default.
-Use `--dialogs 20 --out data/ftpo-pilot` for a small independent test.
+Copy the entire `data/ftpo-50k` directory to the same relative path on
+rigga. Stop the serving process before using its GPUs. From the updated
+trainer checkout on rigga, run `bash mine_ftpo.sh`. The launcher uses the
+existing v2 HF revision, NVMe caches, training venv and GPUs 0–7.
+Override with e.g. `FTPO_GPUS=0,1`. Every GPU runs an independent frozen
+BF16 replica. Rerunning the same command after interruption reuses
+completed worker files for matching inputs and settings, and redoes
+partial workers. No training runs here.
 
-In `data/ftpo-fresh`, read `tokens.bin` as little-endian uint32.
-For each record in `pairs.jsonl`, the input is
-`tokens[offset:offset+prefix_length]` and the target is the next token.
-A row contains one chosen ID and a list of rejected IDs. Keep records
-with the same dialog ID together when splitting. The defaults produce
+The preferences are mined from the supplied demonstrations. They do
+not represent observed rollouts or correctness judgments.
 
-- 20,000 close decisions preferring `</think>` over four highest-scoring
-  ordinary v2 continuations. These are mined alternatives, not observed loops.
-- 20,000 continue decisions preferring the recorded next token over a premature close.
-- 10,000 answer decisions preferring the first answer token over reopening
-  `<think>`. This does not cover untagged reasoning after closure.
+- 20,000 close decisions prefer the demonstrated closing tag over four
+  high-scoring ordinary continuations.
+- 20,000 continue decisions prefer the recorded next token over a premature
+  close. The miner takes the most likely premature closing position among
+  up to four sampled intermediate boundaries in one causal forward.
+- 10,000 answer decisions prefer the first answer token over reopening,
+  double closing or immediate message end. The miner also rejects at most
+  one tentative restart (Wait, Hmm, Maybe or Perhaps) when it ranks in the
+  top 40 before and after the close and differs from the recorded target.
+  This heuristic can include a legitimate alternative. The manifest counts
+  these cases. No rule forces closure solely because a trace is long.
 
-The final manifest records the source revision, shard lists, hashes, and
-counts. The source terms described in DATASET.md apply.
+Read `tokens.bin` as little-endian uint32. For each record in
+`pairs.jsonl`, the input is `tokens[offset:offset+prefix_length]`.
+The next token is the chosen ID. The rejected field is a list of IDs.
+Use one training weight per record, averaging over negatives within it.
+The final `manifest.json` records counts and hashes. The original loop
+trainer expects one rejected token and needs adaptation before training.

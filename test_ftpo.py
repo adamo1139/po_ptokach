@@ -71,22 +71,89 @@ class FTPOTest(unittest.TestCase):
         tags = (0, 1, 2, 3, 4)
         ids = np.array([0, 2, 5, 3, 9, 2] + [7] * 18 + [5] + [6] * 20 + [3, 8, 1, 4])
         punctuation = np.arange(10) == 5
-        mid, close = f.decisions(ids, tags, punctuation, random.Random(42))
-        self.assertEqual((mid, close), (25, 45))
-        row = dict(mid=mid, close=close)
-        meta = dict(opening=2, closing=3)
-        samples = list(f.examples(ids, row, meta, [6, 7], True))
-        self.assertEqual(
-            samples,
-            [
-                ("close", 45, 3, [6, 7]),
-                ("continue", 25, 6, [3]),
-                ("answer", 46, 8, [2]),
-            ],
-        )
-        for _, i, good, bad in samples:
-            self.assertEqual(ids[i], good)
-            self.assertNotIn(good, bad)
-        self.assertEqual(list(f.examples(ids, row, meta, [6, 7], False)), samples[:2])
+        mids, close, n = f.decisions(ids, tags, punctuation, random.Random(42))
+        self.assertEqual((mids, close, n), ([25], 45, 39))
         ids[24] = 6
         self.assertIsNone(f.decisions(ids, tags, punctuation, random.Random(42)))
+
+    def test_exact_mix_and_workers(self):
+        rows = [
+            dict(reasoning_tokens=i % 15000, close=i % 15000 + 100)
+            for i in range(50000)
+        ]
+        f.assign(rows)
+        self.assertEqual(
+            f.Counter(row["kind"] for row in rows),
+            {"close": 20000, "continue": 20000, "answer": 10000},
+        )
+        ordered = sorted(rows, key=lambda r: r["reasoning_tokens"])
+        self.assertTrue(
+            all(
+                sorted(r["kind"] for r in ordered[i : i + 5]) == sorted(f.MIX)
+                for i in range(0, len(rows), 5)
+            )
+        )
+        parts = f.partition(rows, 8)
+        self.assertEqual(sorted(i for part in parts for i in part), list(range(50000)))
+        totals = [sum(rows[i]["close"] for i in part) for part in parts]
+        self.assertLess(max(totals) - min(totals), 16000)
+
+    def test_mining_and_publication(self):
+        import torch
+
+        ids = np.array([0, 2, 6, 7, 6, 8, 3, 9, 1], dtype="<u4")
+        meta = dict(opening=2, closing=3, eos=1, dialogs=5, sha256={})
+        rows = [
+            dict(
+                offset=9 * i,
+                kind=kind,
+                mids=[3, 5],
+                close=6,
+                reasoning_tokens=4,
+                length=9,
+            )
+            for i, kind in enumerate(f.MIX)
+        ]
+        groups = f.partition(rows, 3)
+        with TemporaryDirectory() as d:
+            folder = Path(d)
+            np.tile(ids, 5).tofile(folder / "tokens.bin")
+            for rank, indices in enumerate(groups):
+                with (folder / f"{rank}.jsonl").open("w") as out:
+                    for i in indices:
+                        row = rows[i]
+                        logits = torch.zeros(len(f.positions(row)), 64)
+                        logits[:, 6] = 2
+                        logits[:, 7] = 1
+                        logits[-1, 3] = 3
+                        record = f.choose(
+                            ids, row, meta, logits, torch.arange(5, 64), {6, 9}, 2
+                        )
+                        pos = record["prefix_length"]
+                        self.assertEqual(record["chosen"], ids[pos])
+                        self.assertNotIn(record["chosen"], record["rejected"])
+                        if row["kind"] == "continue":
+                            self.assertEqual(pos, 5)
+                        elif row["kind"] == "close":
+                            self.assertEqual(record["rejected"], [6, 7])
+                        else:
+                            self.assertEqual(pos, 7)
+                            self.assertEqual(record["rejected"], [2, 3, 1, 6])
+                        print(json.dumps(dict(dialog=i, **record)), file=out)
+            f.publish(folder, meta, rows, folder, groups, 2)
+            records = [
+                json.loads(line)
+                for line in (folder / "pairs.jsonl").read_text().splitlines()
+            ]
+            self.assertEqual([r["dialog"] for r in records], list(range(5)))
+            (folder / "0.jsonl").write_text("")
+            with self.assertRaises(ValueError):
+                f.publish(folder, meta, rows, folder, groups, 2)
+
+    def test_completed_shard_reused(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            part = root / "2.jsonl"
+            part.write_text("done")
+            f.worker(2, [], root, root, {}, "cuda", 4, root)
+            self.assertEqual(part.read_text(), "done")

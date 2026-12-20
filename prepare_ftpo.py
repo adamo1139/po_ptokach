@@ -96,7 +96,11 @@ def decisions(ids, tags, punctuation, rng):
     choices = choices[(choices >= begin + 16) & (choices <= close - 16)]
     if not len(choices):
         return None
-    return int(rng.choice(choices)), close
+    return (
+        sorted(rng.sample(choices.tolist(), min(len(choices), 4))),
+        close,
+        close - begin,
+    )
 
 
 def collect(args, path, manifests, names, open_shard, tok, engine, seen):
@@ -157,14 +161,15 @@ def collect(args, path, manifests, names, open_shard, tok, engine, seen):
                         if not positions:
                             rejected["no_intermediate_boundary"] += 1
                             continue
-                        mid, close = positions
+                        mids, close, reasoning_tokens = positions
                         seen.update((prompt, key))
                         seen.update(reasoning)
                         rows.append(
                             dict(
                                 offset=offset,
                                 length=len(ids),
-                                mid=mid,
+                                mids=mids,
+                                reasoning_tokens=reasoning_tokens,
                                 close=close,
                                 shard=name,
                             )
@@ -181,10 +186,13 @@ def collect(args, path, manifests, names, open_shard, tok, engine, seen):
     if len(rows) != args.dialogs:
         raise ValueError("Exhausted unused shards before meeting the requested count")
     rng.shuffle(rows)
+    assign(rows)
     with (path / "dialogs.jsonl").open("w") as out:
         for row in rows:
             print(json.dumps(row), file=out)
     meta = dict(
+        format="ftpo_candidates_v2",
+        eos=tags[1],
         source=SOURCE,
         source_revision=manifests[0]["source_revision"],
         excluded_shards=excluded,
@@ -206,25 +214,200 @@ def collect(args, path, manifests, names, open_shard, tok, engine, seen):
     (path / "source.json").write_text(json.dumps(meta, indent=2))
 
 
-def examples(ids, row, meta, bad, answer):
-    # Prefix is ids[:position]. The chosen token at position must never leak into it.
-    mid, close = row["mid"], row["close"]
-    if ids[close] != meta["closing"] or not 0 < mid < close < len(ids) - 1:
-        raise ValueError("Invalid target offsets")
-    yield "close", close, int(ids[close]), bad
-    yield "continue", mid, int(ids[mid]), [meta["closing"]]
-    if answer:
-        # Explicit reopening is unambiguous. Ordinary answer words can be valid.
-        yield "answer", close + 1, int(ids[close + 1]), [meta["opening"]]
+MIX = ("close", "continue", "answer", "continue", "close")
 
 
-def mine(path, model_dir, tok, device, k):
+def assign(rows):
+    # Every consecutive five examples by final trace length get a 2:2:1 mix.
+    order = sorted(range(len(rows)), key=lambda i: rows[i]["reasoning_tokens"])
+    rng = random.Random(SEED)
+    for start in range(0, len(order), 5):
+        group = order[start : start + 5]
+        rng.shuffle(group)
+        for i, kind in zip(group, MIX):
+            rows[i]["kind"] = kind
+
+
+def partition(rows, workers):
+    # Keep one full replica per device and balance estimated prefill cost.
+    import heapq
+
+    groups = [[] for _ in range(workers)]
+    heap = [(0, r) for r in range(workers)]
+    for i in sorted(range(len(rows)), key=lambda i: rows[i]["close"], reverse=True):
+        cost, r = heapq.heappop(heap)
+        n = rows[i]["close"]
+        groups[r].append(i)
+        heapq.heappush(heap, (cost + n + n * n // CTX, r))
+    return groups
+
+
+def positions(row):
+    if row["kind"] == "continue":
+        return row["mids"]
+    if row["kind"] == "answer":
+        return [row["close"], row["close"] + 1]
+    return [row["close"]]
+
+
+def choose(ids, row, meta, logits, allowed, restarts, k):
     import torch
-    from transformers import AutoModelForCausalLM
+
+    kind = row["kind"]
+    close = meta["closing"]
+    pos = row["close"]
+    if ids[pos] != close or not torch.isfinite(logits).all():
+        raise ValueError("Invalid boundary or nonfinite logits")
+    if kind == "close":
+        # Ordinary alternatives compete against a demonstrated stop.
+        bad = allowed[logits[0, allowed].topk(k).indices].tolist()
+    elif kind == "continue":
+        # Highest premature close probability among real intermediate boundaries.
+        early = logits.float().log_softmax(-1)[:, close]
+        pos = row["mids"][int(early.argmax())]
+        bad = [close]
+    elif kind == "answer":
+        pos += 1
+        bad = [meta["opening"], close, meta["eos"]]
+        # Include a possible untagged restart only when it is a plausible
+        # continuation BOTH before and after the close. Never reject the label.
+        before, after = logits.topk(min(40, logits.shape[-1])).indices.tolist()
+        for token in after:
+            if token in restarts and token in before and token != ids[pos]:
+                bad.append(token)
+                break
+    else:
+        raise ValueError(kind)
+    good = int(ids[pos])
+    if good in bad or not bad or not 0 < pos < len(ids):
+        raise ValueError("Ambiguous preference")
+    return dict(
+        kind=kind,
+        offset=row["offset"],
+        prefix_length=pos,
+        chosen=good,
+        rejected=bad,
+        reasoning_tokens=row["reasoning_tokens"],
+    )
+
+
+def worker(rank, groups, path, model_dir, meta, device, k, work):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    part = work / f"{rank}.jsonl"
+    if part.exists():
+        return
+    if device == "cuda":
+        torch.cuda.set_device(rank)
+        device = f"cuda:{rank}"
+    tok = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_dir,
+        local_files_only=True,
+        dtype=torch.bfloat16,
+        attn_implementation="sdpa",
+        device_map={"": device},
+    ).eval()
+    excluded = (
+        set(tok.all_special_ids)
+        | set(tok.get_added_vocab().values())
+        | {meta["opening"], meta["closing"], meta["eos"]}
+    )
+    allowed = torch.tensor(
+        sorted(set(tok.get_vocab().values()) - excluded), device=device
+    )
+    restarts = set()
+    for word in ("Wait", "Hmm", "Maybe", "Perhaps"):
+        for prefix in ("", " "):
+            enc = tok.encode(prefix + word, add_special_tokens=False)
+            if len(enc) == 1:
+                restarts.add(enc[0])
+    rows = read_rows(path)
+    tokens = np.memmap(path / "tokens.bin", mode="r", dtype="<u4")
+    tmp = part.with_suffix(".tmp")
+    with torch.inference_mode(), tmp.open("w") as out:
+        for i in tqdm(
+            groups[rank], desc=f"Mine {device}", position=rank, mininterval=2
+        ):
+            row = rows[i]
+            start = row["offset"]
+            ids = tokens[start : start + row["length"]]
+            targets = positions(row)
+            # LFM3 is causal. Logits at t-1 predict target t, including when
+            # evaluating multiple candidate positions in the same forward.
+            x = torch.tensor(ids[: max(targets)].astype(np.int64), device=device)[None]
+            keep = torch.tensor(targets, device=device) - 1
+            logits = model(x, use_cache=False, logits_to_keep=keep).logits[0]
+            record = choose(ids, row, meta, logits, allowed, restarts, k)
+            print(json.dumps(dict(dialog=i, **record)), file=out)
+    tmp.replace(part)
+
+
+def read_rows(path):
+    return [
+        json.loads(line) for line in (path / "dialogs.jsonl").read_text().splitlines()
+    ]
+
+
+def publish(path, meta, rows, work, groups, k):
+    tokens = np.memmap(path / "tokens.bin", mode="r", dtype="<u4")
+    records = [None] * len(rows)
+    for rank, indices in enumerate(groups):
+        with (work / f"{rank}.jsonl").open() as f:
+            for i, line in zip(indices, f, strict=True):
+                record = json.loads(line)
+                row = rows[i]
+                pos = record["prefix_length"]
+                if (
+                    record["dialog"] != i
+                    or records[i] is not None
+                    or record["kind"] != row["kind"]
+                    or record["offset"] != row["offset"]
+                    or pos not in positions(row)
+                    or (row["kind"] == "answer" and pos != row["close"] + 1)
+                    or not 0 < pos < row["length"]
+                    or record["chosen"] != tokens[row["offset"] + pos]
+                    or not record["rejected"]
+                    or record["chosen"] in record["rejected"]
+                ):
+                    raise ValueError(f"Bad mined preference for dialog {i}")
+                records[i] = record
+    if len(records) != meta["dialogs"] or None in records:
+        raise ValueError("Incomplete mining")
+    counts = Counter(r["kind"] for r in records)
+    if counts != Counter(MIX[i % 5] for i in range(len(rows))):
+        raise ValueError("Wrong preference mix")
+    with (path / "pairs.jsonl.tmp").open("w") as out:
+        for record in records:
+            print(json.dumps(record), file=out)
+    (path / "pairs.jsonl.tmp").replace(path / "pairs.jsonl")
+    meta["sha256"]["pairs.jsonl"] = checksum(path / "pairs.jsonl")
+    meta.update(
+        format="ftpo_closure_v2",
+        counts=dict(counts),
+        competing_tokens=k,
+        preferences=len(records),
+        workers=len(groups),
+        answer_restart_candidates=sum(
+            r["kind"] == "answer" and len(r["rejected"]) > 3 for r in records
+        ),
+    )
+    (path / "manifest.tmp").write_text(json.dumps(meta, indent=2))
+    (path / "manifest.tmp").replace(path / "manifest.json")
+    print(path, dict(counts), flush=True)
+
+
+def mine(path, model_dir, device, k, workers):
+    import torch
 
     meta = json.loads((path / "source.json").read_text())
-    for name, h in meta["sha256"].items():
-        if checksum(path / name) != h:
+    if meta.get("format") != "ftpo_candidates_v2" or meta["model_sha256"] != WEIGHTS:
+        raise ValueError(
+            "Recollect with prepare_ftpo.py --stage collect in a new directory"
+        )
+    for name in ("tokens.bin", "dialogs.jsonl"):
+        if checksum(path / name) != meta["sha256"][name]:
             raise ValueError(f"Modified input {name}")
     if (
         checksum(model_dir / "tokenizer.json") != meta["tokenizer_sha256"]
@@ -232,69 +415,34 @@ def mine(path, model_dir, tok, device, k):
         or checksum(model_dir / "model.safetensors") != WEIGHTS
     ):
         raise ValueError("Expected the verified local SFT v2 merge")
-    model = (
-        AutoModelForCausalLM.from_pretrained(
-            model_dir,
-            local_files_only=True,
-            dtype=torch.bfloat16,
-            attn_implementation="sdpa",
-        )
-        .eval()
-        .to(device)
+    rows = read_rows(path)
+    if workers > len(rows) or (workers > 1 and device != "cuda"):
+        raise ValueError("Use one CUDA worker per GPU, at most one worker per dialog")
+    if device == "cuda" and torch.cuda.device_count() < workers:
+        raise ValueError(f"Need {workers} visible GPUs")
+    groups = partition(rows, workers)
+    # Reuse completed worker files only for identical input, code and options.
+    key = (
+        checksum(path / "source.json")
+        + checksum(Path(__file__))
+        + f"-{workers}-{k}-{device}"
     )
-    excluded = (
-        set(tok.all_special_ids)
-        | set(tok.get_added_vocab().values())
-        | {meta["opening"], meta["closing"]}
-    )
-    allowed = sorted(set(tok.get_vocab().values()) - excluded)
-    allowed = torch.tensor(allowed, device=device)
-    rows = [
-        json.loads(line) for line in (path / "dialogs.jsonl").read_text().splitlines()
-    ]
-    tokens = np.memmap(path / "tokens.bin", mode="r", dtype="<u4")
-    counts = Counter()
-    with torch.inference_mode(), (path / "pairs.jsonl.tmp").open("w") as out:
-        for i, row in enumerate(tqdm(rows, desc="Mine competing tokens")):
-            start = row["offset"]
-            ids = tokens[start : start + row["length"]]
-            x = torch.tensor(ids[: row["close"]].astype(np.int64), device=device)[None]
-            logits = model(x, use_cache=False, logits_to_keep=1).logits[0, -1]
-            scores = logits.index_select(0, allowed)
-            values, idx = scores.topk(k)
-            if not torch.isfinite(values).all():
-                raise ValueError("Nonfinite competing logits")
-            bad = allowed[idx].tolist()
-            for kind, pos, good, negatives in examples(
-                ids, row, meta, bad, i < len(rows) // 2
-            ):
-                if good in negatives:
-                    raise ValueError("Ambiguous preference")
-                print(
-                    json.dumps(
-                        dict(
-                            dialog=i,
-                            kind=kind,
-                            offset=start,
-                            prefix_length=pos,
-                            chosen=good,
-                            rejected=negatives,
-                        )
-                    ),
-                    file=out,
-                )
-                counts[kind] += 1
-    (path / "pairs.jsonl.tmp").replace(path / "pairs.jsonl")
-    meta["sha256"]["pairs.jsonl"] = checksum(path / "pairs.jsonl")
-    meta.update(format="ftpo_closure_v1", counts=dict(counts), competing_tokens=k)
-    (path / "manifest.tmp").write_text(json.dumps(meta, indent=2))
-    (path / "manifest.tmp").replace(path / "manifest.json")
-    print(path, dict(counts))
+    work = path / (".mine-" + hashlib.sha256(key.encode()).hexdigest()[:20])
+    work.mkdir(exist_ok=True)
+    args = (groups, path, model_dir, meta, device, k, work)
+    if workers > 1:
+        torch.multiprocessing.spawn(worker, args=args, nprocs=workers)
+    else:
+        worker(0, *args)
+    publish(path, meta, rows, work, groups, k)
+    for rank in range(workers):
+        (work / f"{rank}.jsonl").unlink()
+    work.rmdir()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=Path("data/ftpo-fresh"))
+    parser.add_argument("--out", type=Path, default=Path("data/ftpo-50k"))
     parser.add_argument("--model", type=Path, default=MODEL)
     parser.add_argument(
         "--previous",
@@ -302,14 +450,15 @@ def main():
         type=Path,
         default=[Path("data/2b-tools"), Path("data/500m-fresh-32k")],
     )
-    parser.add_argument("--dialogs", type=int, default=20000)
+    parser.add_argument("--dialogs", type=int, default=50000)
     parser.add_argument("--threads", type=int, default=16)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--top-k", type=int, default=4)
+    parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--stage", choices=["all", "collect", "mine"], default="all")
     args = parser.parse_args()
-    if min(args.dialogs, args.threads, args.batch_size, args.top_k) < 1:
+    if min(args.dialogs, args.threads, args.batch_size, args.top_k, args.workers) < 1:
         parser.error("Counts must be positive")
     if (args.out / "manifest.json").exists() or (
         args.stage != "mine" and args.out.exists()
@@ -319,10 +468,10 @@ def main():
         )
     from transformers import AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     if args.stage != "mine":
         from huggingface_hub import HfApi, HfFileSystem
 
+        tok = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
         engine = load_engine(args.model / "tokenizer.json", args.threads)
         manifests = previous(args.previous)
         rev = manifests[0]["source_revision"]
@@ -350,7 +499,7 @@ def main():
             )
             Path(tmp).rename(args.out)
     if args.stage != "collect":
-        mine(args.out, args.model, tok, args.device, args.top_k)
+        mine(args.out, args.model, args.device, args.top_k, args.workers)
 
 
 if __name__ == "__main__":
