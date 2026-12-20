@@ -21,4 +21,8 @@ from huggingface_hub import snapshot_download
 print(snapshot_download("RockTheBoat/loopy-pica-1.7B-SFT-v2",revision=sys.argv[1],local_files_only=True))
 PY
 )
+if [[ ${1:-} == --audit ]]; then
+    shift
+    exec python -u audit_ftpo_signal.py --model "$model" --revision "$revision" "$@"
+fi
 exec torchrun --standalone --nproc-per-node="${#gpus[@]}" train_ftpo.py --model "$model" --revision "$revision" "$@"

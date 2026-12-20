@@ -9,6 +9,7 @@ case "${1:-run}" in
     bash ftpo_77k.sh smoke
     exec bash ftpo_77k.sh train
     ;;
+  audit) exec bash train_ftpo.sh --audit --data "$data" ;;
   mine) exec bash mine_ftpo.sh --english-77k ;;
   smoke|train)
     args=(--data "$data" --selection "$data/english.json" --out runs/ftpo-en-77k-3ep
@@ -16,5 +17,5 @@ case "${1:-run}" in
     if [[ $1 == smoke ]]; then args+=(--smoke); fi
     exec bash train_ftpo.sh "${args[@]}"
     ;;
-  *) echo "Usage: bash ftpo_77k.sh [run|mine|smoke|train]" >&2; exit 2 ;;
+  *) echo "Usage: bash ftpo_77k.sh [run|mine|audit|smoke|train]" >&2; exit 2 ;;
 esac

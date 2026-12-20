@@ -267,3 +267,23 @@ To reduce the pack budget on rigga, stop the old miner and run
 unchanged to reuse completed worker records. The miner imports existing
 prefixes from the previous 16K miner and validates them before continuing.
 Larger packs can change BF16 rounding and the ordering of tied candidates.
+
+### Frozen preference audit
+
+On rigga run `bash ftpo_77k.sh audit`. This evaluates the saved choices on
+the actual mined prefixes with frozen SFT v2, using the local model cache.
+No optimizer, W&B, generation or mining is involved. Each GPU saves resumable
+per-dialog margins in `runs/ftpo-signal/<id>/`. The same command with the
+same visible GPU count reuses them. Reduce `FTPO_MINE_TOKENS` if needed.
+
+The summary separates training and holdout and groups by task and full final
+reasoning length. Each record gets equal weight. Within a record, each
+rejected token gets equal weight. The margin is chosen minus rejected logit.
+`win` measures strictly positive margins. `>=2.0` measures zero preference
+loss. `grad%` measures margins at or below 2. At exactly 2 PyTorch propagates
+a gradient through clamp even though the loss is zero. `hard` counts records
+with a negative margin and `active` counts records with any margin at or
+below 2. Percentiles use the smallest margin in each record. The JSON report
+also includes raw comparison counts and ties. Frozen reference regularization
+is zero. These teacher-forced statistics cannot establish how often free
+generation terminates.
