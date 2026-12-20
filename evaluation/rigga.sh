@@ -22,6 +22,22 @@ else
 fi
 unset VIRTUAL_ENV
 model=RockTheBoat/loopy-pica-1.7B-SFT
+pin=model-revision
+expected=9f5bc26794a89c772cc2b774aae17134bd09c75e09cedf8317343387044cebac
+case ${PICA_VERSION:-v1} in
+    v1) ;;
+    v2)
+        case ${1:-} in
+            serve|serve8|ifeval|gpqa|gpqa-probe|download) ;;
+            *) echo "Unsupported v2 command" >&2; exit 2 ;;
+        esac
+        [[ ${ANTIDOOM:-0} != 1 ]] || { echo "Unset ANTIDOOM for v2" >&2; exit 2; }
+        model=$model-v2
+        pin=model-revision-v2
+        expected=5fc2b895436a09fbd162c9195f029f0cfdde4e4c328a09de5bce1285e548ced1
+        ;;
+    *) echo "Use PICA_VERSION=v1 or v2" >&2; exit 2 ;;
+esac
 train_python=$here/../.venv-train/bin/python
 suite=$work/benchmarks-fabryka-ai
 mkdir -p "$TMPDIR" "$work" "$work/results"
@@ -30,19 +46,19 @@ if [[ ! -x "$train_python" ]]; then
     echo "Missing trainer/.venv-train. Run from the trainer checkout on rigga." >&2
     exit 1
 fi
-if [[ ! -s model-revision ]]; then
-    "$train_python" - "$model" <<'PY'
+if [[ ! -s "$pin" ]]; then
+    "$train_python" - "$model" "$expected" "$pin" <<'PY'
 from huggingface_hub import HfApi
 from pathlib import Path
 import sys
 info=HfApi().model_info(sys.argv[1],files_metadata=True)
 weights=next(f for f in info.siblings if f.rfilename=="model.safetensors")
-if not weights.lfs or weights.lfs.sha256!="9f5bc26794a89c772cc2b774aae17134bd09c75e09cedf8317343387044cebac":
-    raise ValueError("Hub weights differ from the verified three-way merge")
-Path("model-revision").write_text(info.sha+"\n")
+if not weights.lfs or weights.lfs.sha256!=sys.argv[2]:
+    raise ValueError("Hub weights differ from the verified local merge")
+Path(sys.argv[3]).write_text(info.sha+"\n")
 PY
 fi
-revision=$(cat model-revision)
+revision=$(cat "$pin")
 anti_out=$work/loopy-pica-antidoom
 if [[ ${ANTIDOOM:-0} == 1 ]]; then
     [[ -s "$anti_out/ftpo.json" ]] || { echo "Missing AntiDoom checkpoint" >&2; exit 1; }
@@ -51,6 +67,13 @@ if [[ ${ANTIDOOM:-0} == 1 ]]; then
 fi
 printf 'GPU %s | %s @ %s\n' "$CUDA_VISIBLE_DEVICES" "$model" "$revision"
 case "${1:-}" in
+    download)
+        exec "$train_python" - "$model" "$revision" <<'PYTHON'
+from huggingface_hub import snapshot_download
+import sys
+print(snapshot_download(sys.argv[1], revision=sys.argv[2]))
+PYTHON
+        ;;
     anti-smoke)
         exec "$train_python" -u "$here/../anti/fit.py" "$model" "$revision" "$anti_out" --smoke
         ;;
@@ -163,5 +186,5 @@ PY
         printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$work/results/command.txt"
         python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$work/results/runner.log"
         ;;
-    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve8|serve|gpqa-probe|anti-smoke|anti-probe|anti-fit|ifeval|gpqa|codesota|pl|en}" >&2; exit 2 ;;
+    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {download|serve8|serve|gpqa-probe|anti-smoke|anti-probe|anti-fit|ifeval|gpqa|codesota|pl|en}" >&2; exit 2 ;;
 esac

@@ -4,6 +4,11 @@ See [AntiDoom training and comparison](../anti/README.md) for the post-GPQA expe
 Run from the trainer checkout. The launcher uses the existing training Python
 to check the Hub weight hash against the merge and pins the resolved revision
 in `$ROOT/eval/model-revision`. It defaults to the NVMe project directory.
+For the equal 2400M/2500M merge, set `export PICA_VERSION=v2` in both
+terminals. Run `bash evaluation/rigga.sh download` before serving to prefetch
+the verified revision into the shared HF cache. The v2 pin lives in
+`$ROOT/eval/model-revision-v2`. Unset the variable to use v1 again.
+
 ## Chat and instruction following
 
 Run `bash evaluation/rigga.sh serve8` to dedicate GPUs 0–7 to a single
