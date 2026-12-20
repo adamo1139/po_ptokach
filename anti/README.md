@@ -166,3 +166,38 @@ The next token is the chosen ID. The rejected field is a list of IDs.
 Use one training weight per record, averaging over negatives within it.
 The final `manifest.json` records counts and hashes. The original loop
 trainer expects one rejected token and needs adaptation before training.
+
+## English-only FTPO pilot
+
+The checked-in `anti/ftpo-english.json` contains only IDs, filtering metadata
+and hashes for the existing 50K files. The multilingual dataset stays intact.
+Rigga already has the source data, and training reads only the selected
+prefixes. The trainer validates hashes, unique IDs and disjoint splits.
+
+The filter rejects Han and several other scripts throughout each conversation,
+including tools and code. OpenLID-v3 must identify English with a score of
+at least 0.60 for every prose chunk of up to 128 words, split by message and
+reasoning boundaries. Short ambiguous spans and undecodable rejected tokens
+are excluded. This conservative heuristic can lose English code, math, and
+short answers, and can miss brief foreign phrases in English text.
+The selected subset is not representative of the original length distribution.
+To reproduce the index on machina with fasttext 0.9.3 and regex installed,
+run `TOKENIZERS_PARALLELISM=false python ftpo_english.py --out /tmp/selection.json`.
+The training environment does not need the language model or fasttext.
+
+With vLLM stopped, run from the trainer directory on rigga:
+
+```bash
+bash train_ftpo.sh --smoke && bash train_ftpo.sh
+```
+
+The smoke test checks two updates on the longest training prefixes and
+discards them. The real run starts fresh from the pinned SFT v2 weights.
+There are 7,640 unique training examples, with 2,000 more reserved for
+future evaluation. One epoch uses 80 batches of 64 and 40 of 63, with no
+oversampling, truncation or duplicate padding. FTPO averages over rejected
+tokens within each record. The 8-GPU DDP trainer uses LoRA rank 128, alpha 64,
+BF16 autocast, frozen adapter-disabled reference scores, a 12-step warmup
+to 1.5e-5, then constant LR, AdamW with zero weight decay and clipping at 1.
+The training win rate is diagnostic only. W&B project is `loopy pica`.
+The merged model and separate adapter go to `runs/ftpo-english`.
