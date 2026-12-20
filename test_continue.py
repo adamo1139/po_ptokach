@@ -15,6 +15,25 @@ from packed import CONTINUE_SEGMENTS, CONTINUE_EXPORTS, WORKERS, schedule
 
 
 class ContinuationTest(unittest.TestCase):
+    def test_cpu_arrival_after_gpu_work(self):
+        from datetime import timedelta
+        from train import wait_for_workers
+
+        group = object()
+        events = []
+        with (
+            patch("train.torch.cuda.synchronize", side_effect=lambda: events.append("gpu")),
+            patch("train.dist.monitored_barrier",
+                  side_effect=lambda **kw: events.append("cpu")) as barrier,
+            patch("train.time.monotonic", side_effect=[1000, 1700]),
+            patch("builtins.print"),
+        ):
+            self.assertEqual(wait_for_workers(group, 0, 64, "MuLoCo", 0), 700)
+        self.assertEqual(events, ["gpu", "cpu"])
+        barrier.assert_called_once_with(
+            group=group, timeout=timedelta(hours=1), wait_all_ranks=True
+        )
+
     def test_initial_checkpoint(self):
         from train import initial_checkpoint
 

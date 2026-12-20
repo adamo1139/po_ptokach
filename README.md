@@ -65,6 +65,11 @@ with saved backbone activations offloaded to CPU during the forward pass.
 This preserves full attention and loss masks at the cost of extra PCIe traffic.
 Gradients accumulate with the original per-step token denominator.
 
+On rigga, workers finish local GPU work and wait on a CPU Gloo barrier
+before the MuLoCo NCCL operations and mid-round recovery reductions.
+The arrival timeout is one hour. Each rank prints progress every 16 steps
+and its wait time. The launcher uses loopback for this single-host job.
+
 The original schedule is scaled to 576 steps with a 40-step warmup and the
 same average batch. MuLoCo synchronizes every 64 steps for 9 rounds. Throughout continued SFT, user content has weight 0.2
 and reasoning content has weight 0.3 except for the last 1,024 tokens of

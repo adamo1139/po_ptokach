@@ -1,6 +1,7 @@
 """Full LFM3 MuLoCo run. Launch with torchrun, without DDP."""
 
 import argparse
+from datetime import timedelta
 import json
 import os
 from pathlib import Path
@@ -176,6 +177,23 @@ def initial_checkpoint(meta, whole):
     return checkpoint
 
 
+ARRIVAL_TIMEOUT = timedelta(hours=1)
+
+
+def wait_for_workers(group, rank, step, phase, begin):
+    """Finish local GPU work before waiting on CPU for the other workers."""
+    torch.cuda.synchronize()
+    arrived = time.monotonic()
+    print(
+        f"[rank {rank}] {phase} ready step={step} local={arrived - begin:.1f}s",
+        flush=True,
+    )
+    dist.monitored_barrier(group=group, timeout=ARRIVAL_TIMEOUT, wait_all_ranks=True)
+    waited = time.monotonic() - arrived
+    print(f"[rank {rank}] {phase} step={step} waited={waited:.1f}s", flush=True)
+    return waited
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("data/2b-tools"))
@@ -241,6 +259,7 @@ def main():
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
     rank = dist.get_rank()
+    arrivals = dist.new_group(backend="gloo", timeout=ARRIVAL_TIMEOUT)
     if dist.get_world_size() != WORKERS:
         raise ValueError("Requires eight GPUs")
     data = Packed(args.data)
@@ -379,7 +398,7 @@ def main():
     round_loss = torch.zeros((), device="cuda", dtype=torch.float64)
     tokens_seen = 0
     if outer.world > 1:
-        dist.barrier()
+        wait_for_workers(arrivals, rank, start, "startup", time.monotonic())
     torch.cuda.synchronize()
     begin = time.monotonic()
     consumed = 0
@@ -434,9 +453,11 @@ def main():
                 f"grad_norm_pre_clip={pre_clip:.4f} throughput {throughput:,.0f} tok/s {step_tflops:,.1f} TFLOP/s (est.)",
                 flush=True,
             )
-        if step % sync_interval == 0 or step - start == trial:
-            dist.barrier()
+        if rank and step % 16 == 0 and step % sync_interval:
             torch.cuda.synchronize()
+            print(f"[rank {rank}] completed {step}/{steps}", flush=True)
+        if step % sync_interval == 0 or step - start == trial:
+            waited = wait_for_workers(arrivals, rank, step, "MuLoCo", begin)
             local = time.monotonic() - begin
             outer.sync(args.outer_lr, args.momentum)
             torch.cuda.synchronize()
@@ -451,6 +472,7 @@ def main():
                 summary = dict(
                     tflops=model_tflops(flops, elapsed),
                     local_seconds=local,
+                    rank0_wait_seconds=waited,
                     sync_seconds=elapsed - local,
                     tokens=consumed,
                     tokens_s=consumed / elapsed,
@@ -480,6 +502,8 @@ def main():
         elif run is not None:
             run.log(metrics, step=step)
         if recovery.due(step, trial):
+            if step % sync_interval:
+                wait_for_workers(arrivals, rank, step, "recovery", begin)
             save_begin = time.monotonic()
             recovery.save(recovery_path, model, outer, step, resume_settings, run)
             begin += time.monotonic() - save_begin
@@ -487,6 +511,7 @@ def main():
         run.finish()
     if not trial and rank == 0:
         recovery_path.unlink(missing_ok=True)
+    dist.destroy_process_group(arrivals)
     dist.destroy_process_group()
 
 
