@@ -26,17 +26,24 @@ pin=model-revision
 expected=9f5bc26794a89c772cc2b774aae17134bd09c75e09cedf8317343387044cebac
 case ${PICA_VERSION:-v1} in
     v1) ;;
-    v2|ftpo)
+    v2|ftpo|ftpo-hard)
         case ${1:-} in
             serve|serve8|ifeval|gpqa|gpqa-constrained|gpqa-probe|download) ;;
             *) echo "Unsupported $PICA_VERSION command" >&2; exit 2 ;;
         esac
         [[ ${ANTIDOOM:-0} != 1 ]] || { echo "Unset ANTIDOOM for $PICA_VERSION" >&2; exit 2; }
-        if [[ $PICA_VERSION == ftpo ]]; then
+        if [[ $PICA_VERSION == ftpo || $PICA_VERSION == ftpo-hard ]]; then
             model=RockTheBoat/loopy-pica-1.7B-FTPO
             pin=model-revision-ftpo
+            merged=ftpo-english
+            if [[ $PICA_VERSION == ftpo-hard ]]; then
+                model+=-Hard
+                pin+=-hard
+                merged=ftpo-en-77k-hard
+                MAX_TOKENS=${MAX_TOKENS:-40000}
+            fi
             if [[ ! -s "$work/$pin" ]]; then
-                expected=$(sha256sum "$here/../runs/ftpo-english/model.safetensors")
+                expected=$(sha256sum "$here/../runs/$merged/model.safetensors")
                 expected=${expected%% *}
             fi
             if [[ ${1:-} == ifeval ]]; then
@@ -48,7 +55,7 @@ case ${PICA_VERSION:-v1} in
             expected=5fc2b895436a09fbd162c9195f029f0cfdde4e4c328a09de5bce1285e548ced1
         fi
         ;;
-    *) echo "Use PICA_VERSION=v1, v2 or ftpo" >&2; exit 2 ;;
+    *) echo "Use PICA_VERSION=v1, v2, ftpo or ftpo-hard" >&2; exit 2 ;;
 esac
 train_python=$here/../.venv-train/bin/python
 suite=$work/benchmarks-fabryka-ai
