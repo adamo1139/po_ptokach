@@ -220,14 +220,18 @@ def main():
         default=0,
         help="Last N layers to retain without activation checkpointing",
     )
+    parser.add_argument(
+        "--micro-tokens", type=int, default=16384,
+        help="Continuation pack split target. Longer dialogs run alone with CPU activation offload.",
+    )
     parser.add_argument("--chunk", type=int, default=512)
     args = parser.parse_args()
     if args.muon_lr is None:
         args.muon_lr = args.lr
     if not all(math.isfinite(x) and x > 0 for x in (args.lr, args.muon_lr)):
         parser.error("Learning rates must be finite and positive")
-    if min(args.chunk, args.muon_batch) < 1 or args.keep_layers < 0:
-        parser.error("Invalid chunk, Muon batch or retained layer count")
+    if min(args.chunk, args.muon_batch, args.micro_tokens) < 1 or args.keep_layers < 0:
+        parser.error("Invalid chunk, Muon batch, micro-token limit or retained layer count")
     if args.cuda_graphs and not args.compile:
         parser.error("--cuda-graphs requires --compile")
     if args.cudnn_benchmark and args.triton_conv:
@@ -293,6 +297,7 @@ def main():
     )
     if data.whole:
         settings.update(
+            micro_tokens=args.micro_tokens,
             initial_model=model_id,
             initial_revision=model_revision,
             muon_weight_decay=0.0,
@@ -388,12 +393,15 @@ def main():
         step_attention = 0
         consumed += count * WORKERS
         total = torch.zeros((), device="cuda")
-        for offset, n in blocks:
+        for offset, n in data.microblocks(blocks, args.micro_tokens):
             if args.cuda_graphs:
                 torch.compiler.cudagraph_mark_step_begin()
             batch = data.block(offset, n, weight)
             step_attention += attention_flops(model.config, batch["position_ids"])
-            total += backward(model, batch, count, args.chunk, loss_fn)
+            total += backward(
+                model, batch, count, args.chunk, loss_fn,
+                offload=data.whole and n > args.micro_tokens,
+            )
         local_attention += step_attention
         norm = clip_gradients(model)
         lr = learning_rate(step, args.lr, warmup)

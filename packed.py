@@ -81,6 +81,22 @@ class Packed:
                     if any(start not in offsets for start, _ in batch):
                         raise ValueError("Scheduled window would split a conversation")
 
+    def microblocks(self, blocks, limit):
+        """Keep long dialogs alone and greedily group shorter neighbors."""
+        for start, n in blocks:
+            if not self.whole or n <= limit:
+                yield start, n
+                continue
+            end = start + n
+            lo, hi = self.starts.searchsorted([start, end])
+            for i in range(lo + 1, hi + 1):
+                stop = int(self.starts[i]) if i < hi else end
+                previous = int(self.starts[i - 1])
+                if stop - start > limit and previous > start:
+                    yield start, previous - start
+                    start = previous
+            yield start, end - start
+
     def block(self, start, n, weight):
         if not (0 < n <= self.context and 0 <= start <= len(self.tokens) - n):
             raise ValueError((start, n))

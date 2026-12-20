@@ -26,6 +26,20 @@ class FastPath(unittest.TestCase):
             self.assertEqual(kwargs["max_length_q"], 4)
             self.assertEqual(kwargs["max_length_k"], 4)
 
+    def test_split_backward(self):
+        a, b = tiny(), tiny(isolate=False)
+        configure_model(b, triton_conv=False, liger=False, compile_backend="eager")
+        batch = sample()
+        expected = backward(a, batch, 7, loss_fn=summed_ce)
+        total = 0
+        for sl in (slice(0, 4), slice(4, 7)):
+            part = {k: v[:, sl] for k, v in batch.items()}
+            part["seq_idx"] = torch.zeros_like(part["seq_idx"])
+            total += backward(b, part, 7, loss_fn=summed_ce, offload=sl.start == 0)
+        torch.testing.assert_close(total, expected)
+        for p, q in zip(a.parameters(), b.parameters(), strict=True):
+            torch.testing.assert_close(p.grad, q.grad)
+
     def test_muon(self):
         a, b = tiny().bfloat16(), tiny().bfloat16()
         baseline = Local(a)

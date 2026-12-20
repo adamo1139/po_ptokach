@@ -9,6 +9,7 @@ export XDG_CACHE_HOME="$root/.cache" TMPDIR="$root/tmp"
 export TORCH_HOME="$root/.cache/torch" TORCHINDUCTOR_CACHE_DIR="$root/.cache/inductor"
 export TRITON_CACHE_DIR="$root/.cache/triton" CUDA_CACHE_PATH="$root/.cache/cuda"
 export WANDB_CACHE_DIR="$root/.cache/wandb" WANDB_DIR="$root/wandb"
+export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 export NCCL_P2P_LEVEL=SYS OMP_NUM_THREADS=1 TORCHINDUCTOR_COMPILE_THREADS=2
 mkdir -p "$TMPDIR" "$WANDB_DIR"
 test -s data/500m-fresh-32k/manifest.json || { echo "Missing data/500m-fresh-32k/manifest.json" >&2; exit 1; }

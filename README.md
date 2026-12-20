@@ -59,6 +59,12 @@ For the full run omit `--benchmark 16`. Continued SFT starts from the final
 Earlier 500M manifests naming the SFT merge remain usable because the
 tokenizer files and chat template are identical. The trainer records the
 actual initial checkpoint separately from the dataset provenance.
+The trainer splits each 32K pack at dialog boundaries with a default target
+of 16,384 tokens per microbatch (`--micro-tokens`). Longer dialogs run alone
+with saved backbone activations offloaded to CPU during the forward pass.
+This preserves full attention and loss masks at the cost of extra PCIe traffic.
+Gradients accumulate with the original per-step token denominator.
+
 The original schedule is scaled to 576 steps with a 40-step warmup and the
 same average batch. MuLoCo synchronizes every 64 steps for 9 rounds. Throughout continued SFT, user content has weight 0.2
 and reasoning content has weight 0.3 except for the last 1,024 tokens of

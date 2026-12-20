@@ -195,6 +195,18 @@ class ContinuationTest(unittest.TestCase):
                 data.block(start, n, 1)
         self.assertEqual(data.block(5, 8, 1)["input_ids"][0, [0, 4]].tolist(), [99, 99])
 
+    def test_split_packs(self):
+        from packed import Packed
+
+        data = Packed.__new__(Packed)
+        data.whole = True
+        data.starts = np.array([0, 3, 5, 14, 15, 17, 18, 19], dtype="<u8")
+        blocks = [(0, 17), (17, 11)]
+        self.assertEqual(list(data.microblocks(blocks, 5)),
+                         [(0, 5), (5, 9), (14, 3), (17, 2), (19, 9)])
+        data.whole = False
+        self.assertEqual(list(data.microblocks(blocks, 5)), blocks)
+
     def test_continuation_loss_weights(self):
         from packed import Packed
 

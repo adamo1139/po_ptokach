@@ -161,8 +161,14 @@ def forward(model, batch):
     return model.model(**kwargs).last_hidden_state[0]
 
 
-def backward(model, batch, denominator, chunk=512, loss_fn=None):
-    hidden = forward(model, batch)
+def backward(model, batch, denominator, chunk=512, loss_fn=None, *, offload=False):
+    if offload:
+        # Only offload tensors saved by the backbone forward. Keep the head
+        # and checkpoint recomputation on GPU, including the full attention span.
+        with torch.autograd.graph.save_on_cpu(pin_memory=model.device.type == "cuda"):
+            hidden = forward(model, batch)
+    else:
+        hidden = forward(model, batch)
     if loss_fn is not None:
         return weighted_projection(model.lm_head, hidden, batch, denominator, loss_fn)
     labels = batch["labels"][0].to(hidden.device)
