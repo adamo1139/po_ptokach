@@ -203,3 +203,35 @@ BF16 autocast, frozen adapter-disabled reference scores, a 20-step warmup
 to 1.5e-5, then constant LR, AdamW with zero weight decay and clipping at 1.
 The training win rate is diagnostic only. W&B project is `loopy pica`.
 The merged model and separate adapter go to `runs/ftpo-english`.
+
+## 150,000 English training conversations
+
+On machina run `bash ftpo_150k.sh collect` in the repository root.
+This uses the local SFT datasets, the original 50K candidate files, the
+SFT v2 tokenizer, tokenizers 1.0, and the same OpenLID filter as the pilot.
+It streams the remaining 66 Step shards. Each completed shard has a journal
+in `data/ftpo-en-150k.partial`. Repeat the command to resume.
+
+Collection requires 152,000 conversations. If there are too few fresh first
+prompts, the strict command stops with the actual count. The optional
+`bash ftpo_150k.sh collect-more` resumes and makes a second pass that permits
+first prompts from previous datasets only after exhausting new prompts.
+The new set still has distinct first prompts, excludes previously indexed
+conversations and reasoning traces, and keeps previously seen prompts out of
+the holdout. The manifest reports the number of such prompts. Neither mode
+pads a shortfall or samples from previously used shards.
+
+Transfer the completed `data/ftpo-en-150k/` to the same relative path on rigga.
+With the GPUs free run
+
+```bash
+bash ftpo_150k.sh mine && bash ftpo_150k.sh smoke && bash ftpo_150k.sh train
+```
+
+Mining excludes invalid byte fragments and blocked scripts from the closure
+competitors. The audit checks all pairs before creating the split. Training
+uses 60,000 close, 60,000 continue and 30,000 answer records, with a separate
+2,000-record holdout in the same proportions. One pass takes 2,344 updates
+including 234 warmup steps. The pilot hyperparameters and SFT v2 base stay
+the same. Training saves the merged model and adapter to `runs/ftpo-en-150k`
+at completion. Only collection and mining support resume.

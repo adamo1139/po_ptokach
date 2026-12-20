@@ -13,14 +13,20 @@ export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 export CUDA_VISIBLE_DEVICES="${FTPO_GPUS:-0,1,2,3,4,5,6,7}"
 IFS=, read -ra gpus <<< "$CUDA_VISIBLE_DEVICES"
 mkdir -p "$TMPDIR"
-out=data/ftpo-50k
+case "${1:-}" in
+  "") out=data/ftpo-50k; expected=50000 ;;
+  --english-150k) out=data/ftpo-en-150k; expected=152000 ;;
+  *) echo "Usage: bash mine_ftpo.sh [--english-150k]" >&2; exit 2 ;;
+esac
 [[ -s $out/source.json ]] || { echo "Missing $out/source.json. Copy the collection first." >&2; exit 1; }
-python - "$out/source.json" <<'PY'
+python - "$out/source.json" "$expected" <<'PY'
 import json,sys
 with open(sys.argv[1]) as f:
     meta=json.load(f)
-if meta.get("format") != "ftpo_candidates_v2" or meta["dialogs"] != 50000:
-    raise SystemExit("Expected 50,000 fresh FTPO candidates")
+if meta.get("format") != "ftpo_candidates_v2" or meta["dialogs"] != int(sys.argv[2]):
+    raise SystemExit(f"Expected {sys.argv[2]} fresh FTPO candidates")
+if int(sys.argv[2]) == 152000 and not meta.get("language_model"):
+    raise SystemExit("Expected English-screened conversations")
 PY
 pin="$root/eval/model-revision-v2"
 [[ -s "$pin" ]] || PICA_VERSION=v2 bash evaluation/rigga.sh download
@@ -30,4 +36,9 @@ from huggingface_hub import snapshot_download
 print(snapshot_download("RockTheBoat/loopy-pica-1.7B-SFT-v2",revision=sys.argv[1]))
 PY
 )
-exec python -u prepare_ftpo.py --out "$out" --model "$model" --stage mine --workers "${#gpus[@]}"
+if [[ ! -s "$out/manifest.json" ]]; then
+    python -u prepare_ftpo.py --out "$out" --model "$model" --stage mine --workers "${#gpus[@]}"
+fi
+if [[ $expected == 152000 ]]; then
+    python -u ftpo_large.py "$model/tokenizer.json"
+fi

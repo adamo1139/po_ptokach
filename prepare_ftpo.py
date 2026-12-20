@@ -59,8 +59,10 @@ def traces(ids, mask):
     return {digest(ids[a:b]) for a, b in edges.reshape(-1, 2)}
 
 
-def index_previous(paths, manifests):
+def index_previous(paths, manifests, prior_prompts=None):
     seen = set()
+    if prior_prompts is None:
+        prior_prompts = seen
     for path, meta in zip(paths, manifests, strict=True):
         for name in ("tokens.bin", "starts.bin", "loss_types.bin"):
             print(f"Checking {path / name}", flush=True)
@@ -80,7 +82,7 @@ def index_previous(paths, manifests):
             total=len(starts),
             desc=f"Index {path}",
         ):
-            seen.add(first_user(ids[a:b], masks[a:b]))
+            prior_prompts.add(first_user(ids[a:b], masks[a:b]))
             seen.add(digest(ids[a:b]))
             seen.update(traces(ids[a:b], masks[a:b]))
     return seen
@@ -103,7 +105,19 @@ def decisions(ids, tags, punctuation, rng):
     )
 
 
-def collect(args, path, manifests, names, open_shard, tok, engine, seen):
+def collect(
+    args,
+    path,
+    manifests,
+    names,
+    open_shard,
+    tok,
+    engine,
+    seen,
+    pool=None,
+    screening=None,
+    prior_prompts=None,
+):
     rng = random.Random(SEED)
     excluded = sorted(set().union(*(m["sampled_shards"] for m in manifests)))
     tags = tuple(
@@ -122,11 +136,42 @@ def collect(args, path, manifests, names, open_shard, tok, engine, seen):
     rows, used = [], []
     rejected = Counter()
     offset = 0
+    order = fresh_shards(names, excluded)
+    fresh_count = len(order)
+    if prior_prompts is None:
+        prior_prompts = set()
+    if pool is not None:
+        import ftpo_large as large
+
+        header = engine.encode("<|im_start|>user", add_special_tokens=False).ids
+        large.index_pilot(manifests[-1], seen, tags, header, prior_prompts)
+        if getattr(args, "allow_prior_prompts", False):
+            order = order + order
+        identity = [
+            args.dialogs,
+            checksum(args.model / "tokenizer.json"),
+            checksum(args.model / "chat_template.jinja"),
+            *[m["sha256"]["tokens.bin"] for m in manifests],
+            screening["language_model"],
+        ]
+        rows, used, rejected, offset = large.restore(
+            path, order, seen, tags, header, identity
+        )
     with (
-        (path / "tokens.bin").open("wb") as out,
-        tqdm(total=args.dialogs, desc="Fresh FTPO dialogs") as bar,
+        (path / "tokens.bin").open("ab" if pool is not None else "wb") as out,
+        tqdm(total=args.dialogs, initial=len(rows), desc="Fresh FTPO dialogs") as bar,
     ):
-        for name in fresh_shards(names, excluded):
+        for name in order[len(used) :]:
+            if len(rows) == args.dialogs:
+                break
+            if pool is not None:
+                rng = random.Random(f"{SEED}/positions/{name}")
+                start, before = len(rows), rejected.copy()
+            fallback = len(used) >= fresh_count
+            if fallback and len(used) == fresh_count:
+                tqdm.write(
+                    "Fresh prompts exhausted. Allowing earlier prompts with unseen traces."
+                )
             used.append(name)
             bar.set_postfix_str(name)
             with open_shard(name) as stream:
@@ -144,7 +189,10 @@ def collect(args, path, manifests, names, open_shard, tok, engine, seen):
                     rejected["no_final_text"] += len(batch) - len(valid)
                     if not valid:
                         continue
-                    for ids, mask in encode_batch(tok, engine, valid):
+                    encoded = encode_batch(tok, engine, valid)
+                    if pool is not None:
+                        encoded = large.screened(encoded, pool, rejected)
+                    for ids, mask in encoded:
                         if not complete(ids, mask, tags):
                             rejected["oversize_or_incomplete"] += 1
                             continue
@@ -152,6 +200,9 @@ def collect(args, path, manifests, names, open_shard, tok, engine, seen):
                         key = digest(ids)
                         if prompt is None or prompt in seen or key in seen:
                             rejected["duplicate_or_no_user"] += 1
+                            continue
+                        if prompt in prior_prompts and not fallback:
+                            rejected["prior_prompt"] += 1
                             continue
                         reasoning = traces(ids, mask)
                         if not reasoning.isdisjoint(seen):
@@ -174,6 +225,9 @@ def collect(args, path, manifests, names, open_shard, tok, engine, seen):
                                 shard=name,
                             )
                         )
+                        if pool is not None:
+                            rows[-1]["digest"] = key.hex()
+                            rows[-1]["prior_prompt"] = prompt in prior_prompts
                         out.write(ids)
                         offset += len(ids)
                         bar.update()
@@ -181,10 +235,26 @@ def collect(args, path, manifests, names, open_shard, tok, engine, seen):
                             break
                     if len(rows) == args.dialogs:
                         break
+            if pool is not None:
+                large.checkpoint(
+                    path, name, rows[start:], rejected - before, out, identity
+                )
+                tqdm.write(
+                    f"{len(used)}/{len(order)} shards, {len(rows):,} eligible English dialogs"
+                )
             if len(rows) == args.dialogs:
                 break
     if len(rows) != args.dialogs:
-        raise ValueError("Exhausted unused shards before meeting the requested count")
+        raise ValueError(
+            f"Exhausted unused shards: collected {len(rows):,}/{args.dialogs:,}. No records repeated."
+        )
+    if pool is not None:
+        rng = random.Random(SEED)
+        screening["prior_prompt_count"] = sum(row["prior_prompt"] for row in rows)
+        screening["shard_passes"] = len(used)
+        used = list(dict.fromkeys(used))
+        for row in rows:
+            del row["digest"]
     rng.shuffle(rows)
     assign(rows)
     with (path / "dialogs.jsonl").open("w") as out:
@@ -211,7 +281,9 @@ def collect(args, path, manifests, names, open_shard, tok, engine, seen):
         rejected=dict(rejected),
         sha256={n: checksum(path / n) for n in ("tokens.bin", "dialogs.jsonl")},
     )
-    (path / "source.json").write_text(json.dumps(meta, indent=2))
+    meta.update(screening or {})
+    (path / "source.tmp").write_text(json.dumps(meta, indent=2))
+    (path / "source.tmp").replace(path / "source.json")
 
 
 MIX = ("close", "continue", "answer", "continue", "close")
@@ -398,6 +470,7 @@ def worker(rank, groups, path, model_dir, meta, device, k, work):
     excluded = (
         set(tok.all_special_ids)
         | set(tok.get_added_vocab().values())
+        | set(meta.get("excluded_negative_ids", []))
         | {meta["opening"], meta["closing"], meta["eos"]}
     )
     allowed = torch.tensor(
@@ -580,7 +653,18 @@ def main():
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--stage", choices=["all", "collect", "mine"], default="all")
+    parser.add_argument("--english-150k", action="store_true")
+    parser.add_argument("--allow-prior-prompts", action="store_true")
     args = parser.parse_args()
+    if args.allow_prior_prompts and not args.english_150k:
+        parser.error("--allow-prior-prompts requires --english-150k")
+    if args.english_150k:
+        import ftpo_large as large
+
+        if args.stage != "collect":
+            parser.error("--english-150k requires --stage collect")
+        args.dialogs = large.TOTAL
+        args.out = large.ROOT
     if min(args.dialogs, args.threads, args.batch_size, args.top_k, args.workers) < 1:
         parser.error("Counts must be positive")
     if (args.out / "manifest.json").exists() or (
@@ -609,6 +693,39 @@ def main():
             return fs.open(f"datasets/{SOURCE}@{rev}/{name}", "rb", block_size=16 << 20)
 
         args.out.parent.mkdir(parents=True, exist_ok=True)
+        if args.english_150k:
+            from multiprocessing import get_context
+
+            pilot = json.loads((large.PILOT / "source.json").read_text())
+            if (
+                pilot["source_revision"] != rev
+                or pilot["dialogs"] != 50000
+                or pilot["tokenizer_sha256"] != checksum(args.model / "tokenizer.json")
+            ):
+                raise ValueError("Incompatible pilot dataset")
+            manifests = (*manifests, pilot)
+            work = args.out.with_suffix(".partial")
+            work.mkdir(exist_ok=True)
+            screening = large.screen_setup(args.model / "tokenizer.json")
+            prior_prompts = set()
+            with get_context("fork").Pool(8) as pool:
+                collect(
+                    args,
+                    work,
+                    manifests,
+                    names,
+                    open_shard,
+                    tok,
+                    engine,
+                    index_previous(args.previous, manifests[:2], prior_prompts),
+                    pool,
+                    screening,
+                    prior_prompts,
+                )
+            work.rename(args.out)
+            for journal in args.out.glob("*.progress"):
+                journal.unlink()
+            return
         with TemporaryDirectory(dir=args.out.parent) as tmp:
             collect(
                 args,
