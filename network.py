@@ -6,6 +6,17 @@ from torch.nn import functional as F
 from transformers.models.lfm3.modeling_lfm3 import Lfm3ShortConv, Lfm3MLP, Lfm3RMSNorm
 
 
+def install_packed_conv(model):
+    from short_conv import short_conv_forward
+
+    for module in model.modules():
+        if isinstance(module, Lfm3ShortConv):
+            if module.conv.bias is not None:
+                raise ValueError("Packed kernel expects bias-free convolutions")
+            module.forward = MethodType(short_conv_forward, module)
+    model._packed_triton = True
+
+
 def configure_model(
     model,
     *,
@@ -21,14 +32,7 @@ def configure_model(
     if not 0 <= keep_layers <= len(layers):
         raise ValueError("Invalid number of non-checkpointed layers")
     if triton_conv:
-        from short_conv import short_conv_forward
-
-        for module in model.modules():
-            if isinstance(module, Lfm3ShortConv):
-                if module.conv.bias is not None:
-                    raise ValueError("Packed kernel expects bias-free convolutions")
-                module.forward = MethodType(short_conv_forward, module)
-        model._packed_triton = True
+        install_packed_conv(model)
     else:
         isolate_convolutions(model)
 

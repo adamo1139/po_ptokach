@@ -291,6 +291,84 @@ def choose(ids, row, meta, logits, allowed, restarts, k):
     )
 
 
+def packs(indices, rows, limit=16384):
+    batch = []
+    size = 0
+    for i in indices:
+        n = max(positions(rows[i]))
+        if batch and (size + n > limit or len(batch) >= 32):
+            yield batch, size
+            batch, size = [], 0
+        batch.append(i)
+        size += n
+    if batch:
+        yield batch, size
+
+
+def packed_logits(model, inputs, targets):
+    """Gather only decision logits. Both attention and convolution reset by dialog."""
+    import torch
+    from network import forward
+
+    lengths = [max(t) for t in targets]
+    cuts = np.cumsum([0, *lengths[:-1]])
+    x = np.concatenate([ids[:n] for ids, n in zip(inputs, lengths, strict=True)])
+    batch = dict(
+        input_ids=torch.from_numpy(x.astype(np.int64))[None],
+        position_ids=torch.from_numpy(np.concatenate([np.arange(n) for n in lengths]))[
+            None
+        ],
+        seq_idx=torch.from_numpy(
+            np.repeat(np.arange(len(lengths), dtype=np.int32), lengths)
+        )[None],
+    )
+    keep = [
+        int(offset) + t - 1
+        for offset, ts in zip(cuts, targets, strict=True)
+        for t in ts
+    ]
+    hidden = forward(model, batch)
+    return model.lm_head(
+        hidden.index_select(0, torch.tensor(keep, device=hidden.device))
+    ).split([len(t) for t in targets])
+
+
+def resume_prefix(tmp, indices, rows, tokens):
+    """Check all written records and remove only an incomplete trailing line."""
+    if not tmp.exists():
+        return 0
+    done = 0
+    with tmp.open("rb+") as f:
+        while True:
+            start = f.tell()
+            line = f.readline()
+            if not line.endswith(b"\n"):
+                if line:
+                    f.truncate(start)
+                return done
+            r = json.loads(line)
+            if done >= len(indices) or r["dialog"] != indices[done]:
+                raise ValueError(f"Unexpected dialog in {tmp}")
+            validate_record(r, indices[done], rows[indices[done]], tokens)
+            done += 1
+
+
+def validate_record(record, i, row, tokens):
+    pos = record["prefix_length"]
+    if (
+        record["dialog"] != i
+        or record["kind"] != row["kind"]
+        or record["offset"] != row["offset"]
+        or pos not in positions(row)
+        or (row["kind"] == "answer" and pos != row["close"] + 1)
+        or not 0 < pos < row["length"]
+        or record["chosen"] != tokens[row["offset"] + pos]
+        or not record["rejected"]
+        or record["chosen"] in record["rejected"]
+    ):
+        raise ValueError(f"Bad mined preference for dialog {i}")
+
+
 def worker(rank, groups, path, model_dir, meta, device, k, work):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -302,13 +380,21 @@ def worker(rank, groups, path, model_dir, meta, device, k, work):
         torch.cuda.set_device(rank)
         device = f"cuda:{rank}"
     tok = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    fast = device.startswith("cuda")
     model = AutoModelForCausalLM.from_pretrained(
         model_dir,
         local_files_only=True,
         dtype=torch.bfloat16,
-        attn_implementation="sdpa",
+        attn_implementation="flash_attention_2" if fast else "sdpa",
         device_map={"": device},
     ).eval()
+    if fast:
+        from network import install_packed_conv
+        from train import verify_packing
+
+        install_packed_conv(model)
+        verify_packing(model)
+        model.eval()
     excluded = (
         set(tok.all_special_ids)
         | set(tok.get_added_vocab().values())
@@ -326,21 +412,43 @@ def worker(rank, groups, path, model_dir, meta, device, k, work):
     rows = read_rows(path)
     tokens = np.memmap(path / "tokens.bin", mode="r", dtype="<u4")
     tmp = part.with_suffix(".tmp")
-    with torch.inference_mode(), tmp.open("w") as out:
-        for i in tqdm(
-            groups[rank], desc=f"Mine {device}", position=rank, mininterval=2
-        ):
-            row = rows[i]
-            start = row["offset"]
-            ids = tokens[start : start + row["length"]]
-            targets = positions(row)
-            # LFM3 is causal. Logits at t-1 predict target t, including when
-            # evaluating multiple candidate positions in the same forward.
-            x = torch.tensor(ids[: max(targets)].astype(np.int64), device=device)[None]
-            keep = torch.tensor(targets, device=device) - 1
-            logits = model(x, use_cache=False, logits_to_keep=keep).logits[0]
-            record = choose(ids, row, meta, logits, allowed, restarts, k)
-            print(json.dumps(dict(dialog=i, **record)), file=out)
+    indices = groups[rank]
+    done = resume_prefix(tmp, indices, rows, tokens)
+    lengths = [max(positions(rows[i])) for i in indices]
+    if done:
+        tqdm.write(f"{device} recovered {done} complete preferences")
+    with (
+        torch.inference_mode(),
+        tmp.open("a") as out,
+        tqdm(
+            total=sum(lengths),
+            initial=sum(lengths[:done]),
+            desc=f"Mine {device}",
+            unit="tok",
+            unit_scale=True,
+            position=rank,
+            mininterval=2,
+        ) as bar,
+    ):
+        for group, size in packs(indices[done:], rows, 16384 if fast else 1):
+            inputs = [
+                tokens[rows[i]["offset"] : rows[i]["offset"] + rows[i]["length"]]
+                for i in group
+            ]
+            targets = [positions(rows[i]) for i in group]
+            if fast:
+                logits = packed_logits(model, inputs, targets)
+            else:
+                x = torch.tensor(inputs[0][:size].astype(np.int64), device=device)[None]
+                keep = torch.tensor(targets[0], device=device) - 1
+                logits = [model(x, use_cache=False, logits_to_keep=keep).logits[0]]
+            for i, ids, scores in zip(group, inputs, logits, strict=True):
+                record = choose(ids, rows[i], meta, scores, allowed, restarts, k)
+                print(json.dumps(dict(dialog=i, **record)), file=out)
+            out.flush()
+            done += len(group)
+            bar.set_postfix_str(f"{done}/{len(indices)} dialogs", refresh=False)
+            bar.update(size)
     tmp.replace(part)
 
 
@@ -358,20 +466,9 @@ def publish(path, meta, rows, work, groups, k):
             for i, line in zip(indices, f, strict=True):
                 record = json.loads(line)
                 row = rows[i]
-                pos = record["prefix_length"]
-                if (
-                    record["dialog"] != i
-                    or records[i] is not None
-                    or record["kind"] != row["kind"]
-                    or record["offset"] != row["offset"]
-                    or pos not in positions(row)
-                    or (row["kind"] == "answer" and pos != row["close"] + 1)
-                    or not 0 < pos < row["length"]
-                    or record["chosen"] != tokens[row["offset"] + pos]
-                    or not record["rejected"]
-                    or record["chosen"] in record["rejected"]
-                ):
-                    raise ValueError(f"Bad mined preference for dialog {i}")
+                validate_record(record, i, row, tokens)
+                if records[i] is not None:
+                    raise ValueError(f"Duplicate dialog {i}")
                 records[i] = record
     if len(records) != meta["dialogs"] or None in records:
         raise ValueError("Incomplete mining")
@@ -429,6 +526,32 @@ def mine(path, model_dir, device, k, workers):
     )
     work = path / (".mine-" + hashlib.sha256(key.encode()).hexdigest()[:20])
     work.mkdir(exist_ok=True)
+    # Import the original one-dialog miner's progress only for the same
+    # source manifest, GPU count and top-k. Leave its old files untouched.
+    if device == "cuda":
+        import shutil
+
+        old_key = (
+            checksum(path / "source.json")
+            + "f31931f485d1647f42d5c0c032910551fb9393e96669100e327443f36cee4ca0"
+            + f"-{workers}-{k}-{device}"
+        )
+        old = path / (".mine-" + hashlib.sha256(old_key.encode()).hexdigest()[:20])
+        for r in range(workers):
+            tmp = work / f"{r}.tmp"
+            if tmp.exists() or (work / f"{r}.jsonl").exists():
+                continue
+            for suffix in ("jsonl", "tmp"):
+                src = old / f"{r}.{suffix}"
+                if src.is_file():
+                    shutil.copyfile(src, tmp)
+                    break
+        meta["backend"] = "flash_attention_2+triton"
+        meta["previous_sdpa_records"] = sum(
+            f.read_bytes().count(b"\n")
+            for f in old.glob("*")
+            if f.suffix in (".tmp", ".jsonl")
+        )
     args = (groups, path, model_dir, meta, device, k, work)
     if workers > 1:
         torch.multiprocessing.spawn(worker, args=args, nprocs=workers)

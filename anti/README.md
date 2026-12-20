@@ -135,9 +135,15 @@ rigga. Stop the serving process before using its GPUs. From the updated
 trainer checkout on rigga, run `bash mine_ftpo.sh`. The launcher uses the
 existing v2 HF revision, NVMe caches, training venv and GPUs 0–7.
 Override with e.g. `FTPO_GPUS=0,1`. Every GPU runs an independent frozen
-BF16 replica. Rerunning the same command after interruption reuses
-completed worker files for matching inputs and settings, and redoes
-partial workers. No training runs here.
+BF16 replica. CUDA mining uses the training FA2 and Triton convolution
+paths with independent conversation boundaries. Short prefixes share
+forwards up to 16,384 tokens or 32 dialogs. Longer examples run alone.
+The progress bar counts input tokens because the longest dialogs run first.
+Rerunning the same command after interruption reuses complete records
+from each worker for matching inputs and settings, including the original
+single-dialog SDPA miner. Partial trailing lines are discarded. The
+manifest records the count carried over from SDPA. Kernel rounding can
+change near-tied rankings. No training runs here.
 
 The preferences are mined from the supplied demonstrations. They do
 not represent observed rollouts or correctness judgments.

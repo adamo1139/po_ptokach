@@ -157,3 +157,53 @@ class FTPOTest(unittest.TestCase):
             part.write_text("done")
             f.worker(2, [], root, root, {}, "cuda", 4, root)
             self.assertEqual(part.read_text(), "done")
+
+    def test_packed_target_logits(self):
+        import torch
+        from test_model import tiny
+
+        model = tiny().eval()
+        reference = tiny(isolate=False).eval()
+        inputs = [
+            np.array([2, 4, 5, 6, 7, 9]),
+            np.array([2, 6, 8, 7]),
+            np.array([2, 5, 7, 2, 7]),
+        ]
+        targets = [[2, 4, 5], [3], [3, 4]]
+        with torch.inference_mode():
+            actual = f.packed_logits(model, inputs, targets)
+            for x, ts, scores in zip(inputs, targets, actual, strict=True):
+                expected = reference(
+                    torch.tensor(x[: max(ts)])[None],
+                    use_cache=False,
+                    logits_to_keep=torch.tensor(ts) - 1,
+                ).logits[0]
+                torch.testing.assert_close(scores, expected, rtol=0.0001, atol=0.00001)
+
+    def test_partial_resume(self):
+        rows = [
+            dict(kind="close", close=n, offset=0, length=n + 2) for n in [6, 4, 27, 3]
+        ]
+        self.assertEqual(
+            list(f.packs(range(4), rows, 10)), [([0, 1], 10), ([2], 27), ([3], 3)]
+        )
+        with TemporaryDirectory() as d:
+            tmp = Path(d) / "0.tmp"
+            valid = (
+                json.dumps(
+                    dict(
+                        dialog=0,
+                        kind="close",
+                        prefix_length=6,
+                        chosen=6,
+                        rejected=[2],
+                        offset=0,
+                    )
+                )
+                + "\n"
+            )
+            tmp.write_text(valid + '{"dialog":')
+            self.assertEqual(f.resume_prefix(tmp, [0, 1], rows, np.arange(30)), 1)
+            self.assertEqual(tmp.read_text(), valid)
+            with self.assertRaises(ValueError):
+                f.resume_prefix(tmp, [1, 0], rows, np.arange(30))
