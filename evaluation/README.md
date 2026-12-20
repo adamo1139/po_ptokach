@@ -9,6 +9,15 @@ terminals. Run `bash evaluation/rigga.sh download` before serving to prefetch
 the verified revision into the shared HF cache. The v2 pin lives in
 `$ROOT/eval/model-revision-v2`. Unset the variable to use v1 again.
 
+## FTPO IFEval on rigga
+
+Run `PICA_VERSION=ftpo bash evaluation/rigga.sh serve8`. The first run
+checks the uploaded weights against `runs/ftpo-english/model.safetensors`
+and pins the Hub revision separately in `$ROOT/eval/model-revision-ftpo`.
+Once the server is ready, run `PICA_VERSION=ftpo bash evaluation/rigga.sh ifeval`
+in a second terminal. FTPO IFEval defaults to the SFT v2 comparison budget
+of 40,000 generated tokens, with 128 workers and natural thinking closure.
+
 ## Chat and instruction following
 
 Run `bash evaluation/rigga.sh serve8` to dedicate GPUs 0–7 to a single
