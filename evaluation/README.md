@@ -60,6 +60,22 @@ From the trainer checkout, run
 This re-downloads the CSV, checks its hash and every saved prompt, and writes
 `scores-rescored.json` alongside the original results. No inference is needed.
 
+## Constrained GPQA diagnostic
+
+With v2 already served, run
+`PICA_VERSION=v2 MAX_TOKENS=40000 bash evaluation/rigga.sh gpqa-constrained`.
+A small preflight tests the two requests before launching 198 workers.
+The first request stops at the closing token, an early end, or 38,975 tokens.
+The second reuses the exact reasoning IDs, adds one closing tag and the cue
+“The correct answer is”, and samples one allowed space-prefixed letter A–D.
+Both requests use the normal sampler. Reasoning IDs stay in memory only.
+This regenerates reasoning and can require a second prompt prefill.
+
+Report `constrained_accuracy` separately from ordinary GPQA. The
+`by_closure` breakdown distinguishes natural closure, budget exhaustion
+and early stops. A valid letter is guaranteed by the constraint and says
+nothing about the model's ability to finish on its own.
+
 ## Optional base-model retention checks
 
 Stop the eight-replica server before using those GPUs for other jobs.

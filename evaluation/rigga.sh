@@ -28,7 +28,7 @@ case ${PICA_VERSION:-v1} in
     v1) ;;
     v2)
         case ${1:-} in
-            serve|serve8|ifeval|gpqa|gpqa-probe|download) ;;
+            serve|serve8|ifeval|gpqa|gpqa-constrained|gpqa-probe|download) ;;
             *) echo "Unsupported v2 command" >&2; exit 2 ;;
         esac
         [[ ${ANTIDOOM:-0} != 1 ]] || { echo "Unset ANTIDOOM for v2" >&2; exit 2; }
@@ -111,7 +111,7 @@ PY
           --reasoning-parser qwen3 --reasoning-config '{"reasoning_start_str":"<think>","reasoning_end_str":"</think>"}' \
           --enable-auto-tool-choice --tool-call-parser qwen3_coder
         ;;
-    ifeval|gpqa)
+    ifeval|gpqa|gpqa-constrained)
         [[ -x .judge/bin/python ]] || uv venv --python 3.12 .judge
         source .judge/bin/activate
         uv pip install 'transformers==5.24.1' tqdm 'jinja2>=3.1.6'
@@ -137,7 +137,11 @@ if not nltk.download("punkt_tab", download_dir=os.environ["NLTK_DATA"], raise_on
 nltk.sent_tokenize("First sentence. Second sentence.")
 PYTHON
         fi
-        exec python -u "$here/thinking.py" "$1" "$model" "$revision" --port "${PORT:-8000}" \
+        task=("$1")
+        if [[ $1 == gpqa-constrained ]]; then
+            task=(gpqa --constrained)
+        fi
+        exec python -u "$here/thinking.py" "${task[@]}" "$model" "$revision" --port "${PORT:-8000}" \
             ${WORKERS:+--workers "$WORKERS"} ${MAX_TOKENS:+--limit "$MAX_TOKENS"}
         ;;
     pl|en)
@@ -186,5 +190,5 @@ PY
         printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$work/results/command.txt"
         python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$work/results/runner.log"
         ;;
-    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {download|serve8|serve|gpqa-probe|anti-smoke|anti-probe|anti-fit|ifeval|gpqa|codesota|pl|en}" >&2; exit 2 ;;
+    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {download|serve8|serve|gpqa-probe|anti-smoke|anti-probe|anti-fit|ifeval|gpqa|gpqa-constrained|codesota|pl|en}" >&2; exit 2 ;;
 esac

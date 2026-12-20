@@ -16,6 +16,50 @@ from evaluation.thinking import (
 
 
 class ThinkingTest(unittest.TestCase):
+    def test_constrained(self):
+        from evaluation.thinking import constrained_choice, choice_scores, SAMPLING
+
+        config = dict(cue=[90, 91], end=99, letters={1: "A", 2: "B", 3: "C", 4: "D"})
+
+        def reply(tokens, finish):
+            return dict(
+                choices=[dict(token_ids=tokens, finish_reason=finish)],
+                usage=dict(completion_tokens=len(tokens)),
+            )
+
+        rows = []
+        for tokens, finish, closure in [
+            ([8, 90], "stop", "natural"),
+            ([8], "length", "budget"),
+            ([8, 99], "stop", "early_stop"),
+        ]:
+            with patch(
+                "evaluation.thinking.completion",
+                side_effect=[reply(tokens, finish), reply([3], "length")],
+            ) as send:
+                result = constrained_choice(
+                    "url", "model", [7], 1 if finish == "length" else 3, config
+                )
+            first, second = [c.args[0] for c in send.call_args_list]
+            self.assertEqual(first["stop_token_ids"], [90, 99])
+            self.assertEqual(second["prompt"], [7, 8, 90, 91])
+            self.assertEqual(second["max_tokens"], 1)
+            self.assertEqual(second["allowed_token_ids"], [1, 2, 3, 4])
+            for key, value in SAMPLING.items():
+                self.assertEqual(first[key], value)
+                self.assertEqual(second[key], value)
+            self.assertEqual(result["response"], "C")
+            self.assertEqual(result["closure"], closure)
+            self.assertNotIn("token_ids", result)
+            rows.append(dict(result, correct=closure == "budget"))
+        self.assertEqual(choice_scores(rows)["budget"]["accuracy"], 1)
+        with patch(
+            "evaluation.thinking.completion",
+            side_effect=[reply([8], "length"), reply([5], "length")],
+        ):
+            with self.assertRaises(RuntimeError):
+                constrained_choice("url", "model", [7], 1, config)
+
     def test_probe_budget(self):
         from evaluation.thinking import gpqa_budget
 

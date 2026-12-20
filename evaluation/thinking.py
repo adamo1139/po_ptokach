@@ -148,6 +148,95 @@ def loop_summary(results):
     )
 
 
+def completion(body, url):
+    req = Request(
+        url + "/completions",
+        json.dumps(body).encode(),
+        {"Content-Type": "application/json"},
+    )
+    with urlopen(req, timeout=14400) as response:
+        return json.load(response)
+
+
+CUE = "</think>\n\nThe correct answer is"
+
+
+def choice_config(tok):
+    def encode(text):
+        return tok.encode(text, add_special_tokens=False)
+
+    cue = encode(CUE)
+    if encode("</think>") != cue[:1]:
+        raise ValueError("Expected a single closing token")
+    letters = {}
+    for letter in "ABCD":
+        full = encode(CUE + " " + letter)
+        if full[:-1] != cue or full[-1] in letters:
+            raise ValueError("Each answer must have a distinct one-token continuation")
+        letters[full[-1]] = letter
+    return dict(cue=cue, letters=letters, end=tok.convert_tokens_to_ids("<|im_end|>"))
+
+
+def constrained_choice(url, model, ids, budget, config):
+    """Keep the original reasoning IDs in memory only, then sample one letter."""
+    cue, letters, end = config["cue"], config["letters"], config["end"]
+
+    def complete(prompt, limit, **extra):
+        result = completion(
+            dict(
+                model=model,
+                prompt=prompt,
+                max_tokens=limit,
+                add_special_tokens=False,
+                skip_special_tokens=False,
+                return_token_ids=True,
+                **SAMPLING,
+                **extra,
+            ),
+            url,
+        )
+        choice = result["choices"][0]
+        tokens = choice.get("token_ids")
+        if (
+            not isinstance(tokens, list)
+            or len(tokens) != result["usage"]["completion_tokens"]
+        ):
+            raise RuntimeError("Missing or incomplete vLLM completion token IDs")
+        return tokens, choice["finish_reason"]
+
+    tokens, finish = complete(ids, budget, stop_token_ids=[cue[0], end])
+    natural = bool(tokens and tokens[-1] == cue[0])
+    reason = tokens[:-1] if natural or (tokens and tokens[-1] == end) else tokens
+    if cue[0] in reason or end in reason:
+        raise RuntimeError("Server ignored the reasoning stop tokens")
+    closure = "natural" if natural else "budget" if finish == "length" else "early_stop"
+    answer, _ = complete(ids + reason + cue, 1, allowed_token_ids=list(letters))
+    if len(answer) != 1 or answer[0] not in letters:
+        raise RuntimeError("vLLM did not return one permitted A-D token")
+    return dict(
+        response=letters[answer[0]],
+        tokens=len(tokens) + 1,
+        reasoning_tokens=len(reason),
+        reasoning_present=bool(reason),
+        reasoning_closed=natural,
+        closure=closure,
+        finish=finish,
+    )
+
+
+def choice_scores(results):
+    report = {}
+    for kind in ("natural", "budget", "early_stop"):
+        subset = [r for r in results if r["closure"] == kind]
+        hits = sum(r["correct"] for r in subset)
+        report[kind] = dict(
+            total=len(subset),
+            correct=hits,
+            accuracy=hits / len(subset) if subset else None,
+        )
+    return report
+
+
 def generate(url, model, ids, limit, budget=None, probe_tok=None):
     body = dict(
         model=model,
@@ -162,13 +251,7 @@ def generate(url, model, ids, limit, budget=None, probe_tok=None):
         body["return_token_ids"] = True
     if budget is not None:
         body["thinking_token_budget"] = budget
-    req = Request(
-        url + "/completions",
-        json.dumps(body).encode(),
-        {"Content-Type": "application/json"},
-    )
-    with urlopen(req, timeout=14400) as response:
-        result = json.load(response)
+    result = completion(body, url)
     choice = result["choices"][0]
     reasoning, end, answer = choice["text"].partition("</think>")
     valid = bool(end and reasoning.removeprefix("<think>").strip())
@@ -225,7 +308,14 @@ def main():
     parser.add_argument("--workers", type=int)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--anti-probe", action="store_true")
+    parser.add_argument("--constrained", action="store_true")
     a = parser.parse_args()
+    if a.constrained:
+        if a.task != "gpqa" or a.anti_probe:
+            parser.error("--constrained requires standard GPQA")
+        if a.limit is None:
+            a.limit = 40000
+        a.answer_cue = CUE
     if a.anti_probe and a.task != "gpqa":
         parser.error("--anti-probe requires gpqa")
     if a.limit is None and a.task == "ifeval":
@@ -283,7 +373,10 @@ def main():
         if len(ids) + a.limit > served["max_model_len"]:
             raise ValueError("Increase MAX_LEN on the server or lower MAX_TOKENS")
         prompts.append(ids)
-    if a.thinking_token_budget is not None:
+    if a.constrained:
+        config = choice_config(tok)
+        constrained_choice(url, a.model, prompts[0], 8, config)
+    elif a.thinking_token_budget is not None:
         probe = generate(url, a.model, prompts[0], 16, 8, probe_tok)
         if not probe["reasoning_closed"]:
             raise RuntimeError(
@@ -295,6 +388,8 @@ def main():
     from datetime import datetime
 
     name = "gpqa-probe" if a.anti_probe else a.task
+    if a.constrained:
+        name = "gpqa-constrained"
     out = Path("results") / f"{name}-thinking-{datetime.now():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True)
     (out / "settings.json").write_text(
@@ -310,8 +405,20 @@ def main():
         ThreadPoolExecutor(a.workers) as pool,
     ):
         futures = {
-            pool.submit(
-                generate, url, a.model, p, a.limit, a.thinking_token_budget, probe_tok
+            (
+                pool.submit(
+                    constrained_choice, url, a.model, p, a.thinking_token_budget, config
+                )
+                if a.constrained
+                else pool.submit(
+                    generate,
+                    url,
+                    a.model,
+                    p,
+                    a.limit,
+                    a.thinking_token_budget,
+                    probe_tok,
+                )
             ): i
             for i, p in enumerate(prompts)
         }
@@ -346,6 +453,12 @@ def main():
         stats.update(score_ifeval(source, results, out))
     else:
         stats.update(gpqa_scores(results))
+        if a.constrained:
+            stats["by_closure"] = choice_scores(results)
+            stats["reasoning_truncated"] = stats.pop("truncated")
+            stats["injected_closures"] = stats.pop("unclosed")
+            stats["constrained_accuracy"] = stats.pop("accuracy")
+            del stats["strict_accuracy"]
         if a.anti_probe:
             stats.update(loop_summary(results))
     report = json.dumps(stats, indent=2)
