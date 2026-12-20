@@ -9,7 +9,7 @@ case "${1:-run}" in
     bash ftpo_77k.sh smoke
     exec bash ftpo_77k.sh train
     ;;
-  audit) exec bash train_ftpo.sh --audit --data "$data" ;;
+  audit) shift; exec bash train_ftpo.sh --audit --data "$data" "$@" ;;
   mine) exec bash mine_ftpo.sh --english-77k ;;
   smoke|train)
     args=(--data "$data" --selection "$data/english.json" --out runs/ftpo-en-77k-3ep

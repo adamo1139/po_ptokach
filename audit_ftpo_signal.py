@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 from pathlib import Path
 
 import numpy as np
@@ -58,15 +59,34 @@ def stats(values):
     )
 
 
-def summarize(rows, scores, indices):
+def length_bucket(row):
     bins = (0, 512, 2048, 8192, 16384, 32769)
+    n = row["reasoning_tokens"]
+    return next(f"{lo}-{hi - 1}" for lo, hi in zip(bins, bins[1:]) if lo <= n < hi)
+
+
+def sample_split(rows, indices, percent, seed):
+    """Allocate the rounded split total proportionally by task and length."""
+    groups = {}
+    for i in indices:
+        row = rows[i]
+        groups.setdefault((row["kind"], length_bucket(row)), []).append(i)
+    target = max(1, (len(indices) * percent + 50) // 100)
+    counts = {key: len(group) * percent // 100 for key, group in groups.items()}
+    ranked = sorted(groups, key=lambda key: (-(len(groups[key]) * percent % 100), key))
+    for key in ranked[: target - sum(counts.values())]:
+        counts[key] += 1
+    rng = random.Random(seed)
+    return sorted(
+        i for key in sorted(groups) for i in rng.sample(groups[key], counts[key])
+    )
+
+
+def summarize(rows, scores, indices):
     groups = {}
     for i in indices:
         r = rows[i]
-        n = r["reasoning_tokens"]
-        bucket = next(
-            f"{lo}-{hi - 1}" for lo, hi in zip(bins, bins[1:]) if lo <= n < hi
-        )
+        bucket = length_bucket(r)
         for key in ("all", r["kind"], f"all/{bucket}", f"{r['kind']}/{bucket}"):
             groups.setdefault(key, []).append(scores[i])
     return {key: stats(groups[key]) for key in sorted(groups)}
@@ -163,7 +183,11 @@ def main():
     parser.add_argument(
         "--tokens", type=int, default=int(os.getenv("FTPO_MINE_TOKENS", "65536"))
     )
+    parser.add_argument("--percent", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=3407)
     args = parser.parse_args()
+    if not 1 <= args.percent <= 100:
+        parser.error("--percent must be between 1 and 100")
     workers = torch.cuda.device_count()
     if not workers or args.tokens < 1:
         parser.error("Expected CUDA devices and a positive pack budget")
@@ -176,7 +200,15 @@ def main():
         raise ValueError("Expected frozen SFT v2 weights")
     rows = read_pairs(args.data)
     tokens = np.memmap(args.data / "tokens.bin", mode="r", dtype="<u4")
-    for i, r in enumerate(rows):
+    if len(split["train"]) + len(split["holdout"]) != len(rows):
+        raise ValueError("Expected the complete English dataset")
+    sample = {
+        name: sample_split(rows, split[name], args.percent, args.seed)
+        for name in ("train", "holdout")
+    }
+    ids = sorted(sample["train"] + sample["holdout"])
+    for i in ids:
+        r = rows[i]
         if (
             r["dialog"] != i
             or not 0 < r["prefix_length"] <= 32768
@@ -184,16 +216,16 @@ def main():
             or tokens[r["offset"] + r["prefix_length"]] != r["chosen"]
         ):
             raise ValueError(f"Invalid prefix {i}")
-    if len(split["train"]) + len(split["holdout"]) != len(rows):
-        raise ValueError("Expected the complete English dataset")
-    groups = partition([{"close": r["prefix_length"]} for r in rows], workers)
-    key = hashlib.sha256(
-        f"{WEIGHTS}-{split['sha256']['pairs.jsonl']}-{workers}-v1".encode()
-    ).hexdigest()[:16]
+    parts = partition([{"close": rows[i]["prefix_length"]} for i in ids], workers)
+    groups = [[ids[j] for j in group] for group in parts]
+    cache = f"{WEIGHTS}-{split['sha256']['pairs.jsonl']}-{workers}-v1"
+    if len(ids) != len(rows):
+        cache += json.dumps(sample, sort_keys=True)
+    key = hashlib.sha256(cache.encode()).hexdigest()[:16]
     out = Path("runs/ftpo-signal") / key
     out.mkdir(parents=True, exist_ok=True)
     print(
-        f"Frozen baseline on {workers} GPUs, {len(rows):,} records. Scores in {out}",
+        f"Frozen baseline on {workers} GPUs, {len(ids):,}/{len(rows):,} records ({args.percent}%). Scores in {out}",
         flush=True,
     )
     torch.multiprocessing.spawn(worker, args=(args, groups, out), nprocs=workers)
@@ -203,13 +235,14 @@ def main():
             for i, line in zip(indices, f, strict=True):
                 scores[i] = checked(line, i, rows[i])
     report = dict(
+        sampling=dict(percent=args.percent, seed=args.seed, ids=sample),
         revision=args.revision,
         model_sha256=WEIGHTS,
         dataset=split["sha256"],
         selection=checksum(args.data / "english.json"),
     )
     for name in ("train", "holdout"):
-        report[name] = summarize(rows, scores, split[name])
+        report[name] = summarize(rows, scores, sample[name])
         print(
             f"\n{name:22} records    win  >=2.0   grad%    loss    mean   hard   active   worst margin p10/p50/p90"
         )

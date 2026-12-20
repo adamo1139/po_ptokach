@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from audit_ftpo_signal import margins, resume, stats, summarize
+from audit_ftpo_signal import margins, resume, stats, summarize, sample_split
 from train_ftpo import loss_for_rows
 
 
@@ -36,6 +36,30 @@ class SignalTest(unittest.TestCase):
         self.assertEqual(result["active"], 1.0)
         self.assertEqual(result["satisfied"], 1.0)
         self.assertEqual(result["positive_loss"], 0.0)
+
+    def test_sample(self):
+        rows = [
+            dict(
+                kind=("close", "answer", "continue")[i % 3],
+                reasoning_tokens=(200, 9000)[i % 2],
+            )
+            for i in range(77018)
+        ]
+        indices = list(range(len(rows)))
+        train = sample_split(rows, indices[:75018], 5, 3407)
+        held = sample_split(rows, indices[75018:], 5, 3407)
+        self.assertEqual(len(set(train)), 3751)
+        self.assertEqual(len(set(held)), 100)
+        self.assertTrue(set(train).isdisjoint(held))
+        self.assertEqual(train, sample_split(rows, indices[:75018], 5, 3407))
+        self.assertEqual(sample_split(rows, held, 100, 3407), held)
+        self.assertIn(
+            sum(
+                rows[i]["kind"] == "close" and rows[i]["reasoning_tokens"] == 9000
+                for i in train
+            ),
+            (625, 626),
+        )
 
     def test_bins(self):
         rows = [dict(kind="close", reasoning_tokens=n) for n in (511, 512, 8192, 32768)]

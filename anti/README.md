@@ -270,7 +270,11 @@ Larger packs can change BF16 rounding and the ordering of tied candidates.
 
 ### Frozen preference audit
 
-On rigga run `bash ftpo_77k.sh audit`. This evaluates the saved choices on
+On rigga run `bash ftpo_77k.sh audit`. The default 5% sample covers 3,751
+training records and 100 holdout records, proportional by task and reasoning
+length within each split. Small bins can round to zero. The report saves
+the sampled IDs and seed (3407). Use `bash ftpo_77k.sh audit --percent 100`
+for the full baseline. This evaluates the saved choices on
 the actual mined prefixes with frozen SFT v2, using the local model cache.
 No optimizer, W&B, generation or mining is involved. Each GPU saves resumable
 per-dialog margins in `runs/ftpo-signal/<id>/`. The same command with the
