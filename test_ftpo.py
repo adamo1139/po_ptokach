@@ -207,3 +207,34 @@ class FTPOTest(unittest.TestCase):
             self.assertEqual(tmp.read_text(), valid)
             with self.assertRaises(ValueError):
                 f.resume_prefix(tmp, [1, 0], rows, np.arange(30))
+
+    def test_audit_labels(self):
+        from audit_ftpo import validate_pair
+
+        ids = [0, 2, 6, 7, 6, 8, 3, 9, 1]
+        meta = dict(opening=2, closing=3, eos=1, competing_tokens=2)
+        for kind, p, bad in [
+            ("close", 6, [4, 5]),
+            ("continue", 3, [3]),
+            ("answer", 7, [2, 3, 1, 6]),
+        ]:
+            row = dict(offset=0, kind=kind, mids=[3, 5], close=6, reasoning_tokens=4)
+            pair = dict(
+                dialog=0,
+                kind=kind,
+                offset=0,
+                prefix_length=p,
+                chosen=ids[p],
+                rejected=bad,
+                reasoning_tokens=4,
+            )
+            self.assertEqual(validate_pair(0, row, ids, pair, meta, range(10), {6}), p)
+            for change in (
+                dict(dialog=1),
+                dict(chosen=0),
+                dict(rejected=[ids[p]]),
+                dict(rejected=[8, 8]),
+                dict(prefix_length=p - 1),
+            ):
+                with self.assertRaises(ValueError):
+                    validate_pair(0, row, ids, pair | change, meta, range(10), {6})
