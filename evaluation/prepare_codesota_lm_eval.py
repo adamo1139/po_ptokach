@@ -12,13 +12,14 @@ with TemporaryDirectory(dir=overlay) as temporary:
     copied = Path(temporary) / "lm_eval"
     # Preserve the pinned task YAMLs and text scoring code.
     shutil.copytree(source, copied, ignore=shutil.ignore_patterns("__pycache__"))
-    vision = copied / "models" / "hf_vlms.py"
-    vision.write_text(
-        vision.read_text().replace(
-            "transformers.AutoModelForVision2Seq",
-            "transformers.AutoModelForImageTextToText",
+    for name in ("hf_vlms.py", "huggingface.py"):
+        module = copied / "models" / name
+        module.write_text(
+            module.read_text().replace(
+                "transformers.AutoModelForVision2Seq",
+                "transformers.AutoModelForImageTextToText",
+            )
         )
-    )
     destination = overlay / "lm_eval"
     if destination.exists():
         shutil.rmtree(destination)
