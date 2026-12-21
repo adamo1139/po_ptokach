@@ -161,9 +161,9 @@ PY
         if [[ $1 == serve-if ]]; then
             exec vllm serve "$model" --served-model-name pica77kq3 \
               --data-parallel-size "$replicas" --tensor-parallel-size 1 --api-server-count 1 \
-              --host 127.0.0.1 --port "$PORT" --dtype bfloat16 --max-model-len 65536 \
+              --host 127.0.0.1 --port "$PORT" --dtype bfloat16 --max-model-len "${MAX_LEN:-73728}" \
               --gpu-memory-utilization 0.80 --enforce-eager "${reasoning_args[@]}" \
-              --generation-config vllm --override-generation-config '{"top_p":0.95}' --seed 0
+              --generation-config vllm --override-generation-config "$(<"$here/sampling.json")" --seed 0
         fi
         exec vllm serve "$model" "${model_revision_args[@]}" \
           --data-parallel-size "$replicas" --tensor-parallel-size 1 --api-server-count 1 \

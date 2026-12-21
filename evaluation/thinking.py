@@ -140,7 +140,7 @@ def rescore_gpqa(run):
     return report
 
 
-SAMPLING = dict(temperature=0.7, top_k=40, top_p=0.95, repetition_penalty=1.05)
+SAMPLING = json.loads(Path(__file__).with_name("sampling.json").read_text())
 
 
 def loop_diagnostics(choice, tok, budget):
