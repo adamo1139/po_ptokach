@@ -158,3 +158,20 @@ The late-loop counts refer to the detected boundary, not the earliest token
 where a shorter run would have detected it. The detector can miss repetition
 expressed in different words. These are fresh samples, so use the new
 accuracy and loop counts together.
+
+### Fabryka instruction-following suite on rigga
+
+From the trainer checkout run `bash evaluation/rigga.sh serve-if` on GPUs 4–7.
+Once ready, run `bash evaluation/rigga.sh if-suite` in another terminal.
+Use `ifbench`, `ifstruct` or `multi-if` individually, or append `--limit 5`
+for a smoke test. Both commands default to port 8001. Set PORT on both to change it.
+
+The suite uses the local merged ftpo-en-77k-full-3ep checkpoint and the LFM3
+reasoning recipes at Fabryka commit 3e27f7a089c3738dbaca8ead7bc234436f6c861b.
+It uses 128 workers, temperature 0.6, top_p 0.95 and 32768 generated tokens per
+turn. The server separates reasoning from the scored answer. The launcher
+changes model names, routes NLTK data to private storage, and extends IFBench's
+300-second request timeout for slow generations. Scorers run unchanged.
+Each invocation stages independent harnesses under eval/results/fabryka-ftpo-full-*.
+Look in each task's results/ for summaries or out/limit/ for limited runs.
+Multi-IF uses a separate pinned Python environment in eval/.multi-if.

@@ -1,0 +1,91 @@
+"""Run Fabryka's pinned LFM3 recipes in isolated directories under eval/results."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from urllib.request import Request, urlopen
+
+REV = "3e27f7a089c3738dbaca8ead7bc234436f6c861b"
+TASKS = ("ifbench", "ifstruct", "multi-if")
+ALIAS = "pica77k"
+LABEL = "loopy-pica-ftpo-full"
+
+
+def stage(suite, dest, task):
+    dest.mkdir()
+    files = ["run.sh", "summarize.py", "README.md"]
+    if task == "multi-if":
+        files.extend(["requirements.txt", "patch_api_client.py"])
+    else:
+        files.append("convert_hf.py")
+        if task == "ifstruct":
+            files.append("eval_timeout.py")
+    for name in files:
+        src = f"{REV}:research/benchmarks/{task}/{name}"
+        text = subprocess.check_output(["git", "-C", suite, "show", src], text=True)
+        if name == "run.sh":
+            # Use the reasoning preset, with distinct model and output names.
+            text = text.replace("lfm3-1.7b", LABEL).replace("lfm3", ALIAS)
+            text = text.replace("nltk.downloader -q punkt", 'nltk.downloader -q -d "$NLTK_DATA" punkt')
+            if task == "ifbench":
+                # Slow cards can exceed the client's 300s timeout on long generations.
+                text = text.replace('cd "$REPO"\n', '''cd "$REPO"
+sed -Ei 's/(timeout[[:space:]]*=[[:space:]]*)300([^0-9]|$)/\\13600\\2/g' generate_responses.py
+''')
+        elif name == "patch_api_client.py":
+            text = text.replace("'lfm3'", repr(ALIAS))
+        (dest / name).write_text(text)
+    subprocess.run(["bash", "-n", dest / "run.sh"], check=True)
+
+
+def probe(url):
+    body = dict(model=ALIAS, messages=[dict(role="user", content="What is 17 times 23?")],
+                temperature=0.6, max_tokens=256)
+    req = Request(url + "/chat/completions", data=json.dumps(body).encode(),
+                  headers={"Content-Type": "application/json"})
+    with urlopen(req, timeout=180) as response:
+        message = json.load(response)["choices"][0]["message"]
+    if not (message.get("reasoning") or message.get("reasoning_content") or "").strip():
+        raise SystemExit("No separate reasoning returned. Check the serve-if server.")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("task", choices=(*TASKS, "if-suite"))
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--port", type=int, default=8001)
+    parser.add_argument("--workers", type=int, default=128)
+    parser.add_argument("--limit", type=int)
+    args = parser.parse_args()
+    if args.workers < 1 or (args.limit is not None and args.limit < 1):
+        parser.error("workers and limit must be positive")
+    url = f"http://127.0.0.1:{args.port}/v1"
+    probe(url)
+    suite = Path.cwd() / "benchmarks-fabryka-ai"
+    root = Path(tempfile.mkdtemp(prefix="fabryka-ftpo-full-", dir=Path.cwd() / "results")).resolve()
+    print(root)
+    (root / "run.json").write_text(json.dumps(dict(vars(args), revision=REV, alias=ALIAS,
+        parser="deepseek_r1", ifbench_timeout_seconds=3600), indent=2))
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    if not runtime.is_dir() or runtime.stat().st_uid != os.getuid():
+        runtime = Path.home()
+    nltk = runtime / "loopy-pica-nltk"
+    nltk.mkdir(mode=0o700, exist_ok=True)
+    tasks = TASKS if args.task == "if-suite" else [args.task]
+    for task in tasks:
+        dest = root / task
+        stage(suite, dest, task)
+        env = dict(os.environ, BASE_URL=url, WORKERS=str(args.workers), THREADS=str(args.workers),
+                   OUT_DIR=str(dest / "out"), VENV=str(Path.cwd() / ".multi-if"),
+                   NLTK_DATA=str(nltk), OPENAI_API_KEY="EMPTY", OPENAI_BASE_URL=url)
+        cmd = ["bash", "run.sh", LABEL]
+        if args.limit:
+            cmd.extend(["--limit", str(args.limit)])
+        print(f"Running {task} with {args.workers} workers")
+        subprocess.run(cmd, cwd=dest, env=env, check=True)
+
+
+if __name__ == "__main__":
+    main()

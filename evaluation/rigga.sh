@@ -14,7 +14,7 @@ replicas=1
 if [[ ${1:-} == serve8 ]]; then
     export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     replicas=8
-elif [[ ${1:-} == serve4 ]]; then
+elif [[ ${1:-} == serve4 || ${1:-} == serve-if ]]; then
     export CUDA_VISIBLE_DEVICES=4,5,6,7
     replicas=4
 elif [[ ${1:-} == anti-fit || ${1:-} == anti-smoke ]]; then
@@ -23,6 +23,15 @@ elif [[ ${1:-} == anti-fit || ${1:-} == anti-smoke ]]; then
 else
     export CUDA_VISIBLE_DEVICES=${GPU:-0}
 fi
+case ${1:-} in
+    serve-if|if-suite|ifbench|ifstruct|multi-if)
+        PICA_VERSION=${PICA_VERSION:-ftpo-full}
+        [[ $PICA_VERSION == ftpo-full && ${ANTIDOOM:-0} != 1 ]] || exit 2
+        PORT=${PORT:-8001}
+        WORKERS=${WORKERS:-128}
+        if [[ $1 != serve-if ]]; then export CUDA_VISIBLE_DEVICES=""; fi
+        ;;
+esac
 unset VIRTUAL_ENV
 model=RockTheBoat/loopy-pica-1.7B-SFT
 pin=model-revision
@@ -31,7 +40,7 @@ case ${PICA_VERSION:-v1} in
     v1) ;;
     ftpo-full)
         case ${1:-} in
-            serve|serve4|serve8|codesota|en|ifeval|arc-easy|arc-challenge|gpqa) ;;
+            serve-if|if-suite|ifbench|ifstruct|multi-if|serve|serve4|serve8|codesota|en|ifeval|arc-easy|arc-challenge|gpqa) ;;
             *) echo "Unsupported ftpo-full command" >&2; exit 2 ;;
         esac
         model=$(realpath "$here/../runs/ftpo-en-77k-full-3ep")
@@ -131,7 +140,11 @@ PYTHON
         exec python -u "$here/../anti/collect.py" "${1#anti-}" "$model" "$revision" "$train_python" \
             --out "$anti_out" --port "${PORT:-8000}" ${WORKERS:+--workers "$WORKERS"} --target "${PAIRS:-20000}"
         ;;
-    serve|serve4|serve8)
+    if-suite|ifbench|ifstruct|multi-if)
+        [[ -d "$suite/.git" ]] || git clone https://github.com/slayerlabs/benchmarks-fabryka-ai.git "$suite"
+        exec "$train_python" -u "$here/fabryka_if.py" "$1" --port "$PORT" --workers "$WORKERS" --model "$model" "${@:2}"
+        ;;
+    serve-if|serve|serve4|serve8)
         if [[ ! -x .serve/bin/vllm ]]; then
             [[ -x .serve/bin/python ]] || uv venv --python 3.12 .serve
             source .serve/bin/activate
@@ -144,6 +157,13 @@ import torch
 if torch.cuda.device_count() != int(sys.argv[1]):
     raise SystemExit(f"Expected {sys.argv[1]} CUDA devices, saw {torch.cuda.device_count()}")
 PY
+        if [[ $1 == serve-if ]]; then
+            exec vllm serve "$model" --served-model-name pica77k \
+              --data-parallel-size 4 --tensor-parallel-size 1 --api-server-count 1 \
+              --host 127.0.0.1 --port "$PORT" --dtype bfloat16 --max-model-len 65536 \
+              --gpu-memory-utilization 0.80 --enforce-eager --reasoning-parser deepseek_r1 \
+              --generation-config vllm --override-generation-config '{"top_p":0.95}' --seed 0
+        fi
         exec vllm serve "$model" "${model_revision_args[@]}" \
           --data-parallel-size "$replicas" --tensor-parallel-size 1 --api-server-count 1 \
           --host 127.0.0.1 --port "${PORT:-8000}" --dtype bfloat16 \
@@ -264,5 +284,5 @@ PY
         printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$destination/command.txt"
         python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$destination/runner.log"
         ;;
-    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {download|serve8|serve4|serve|gpqa-probe|anti-smoke|anti-probe|anti-fit|ifeval|arc-easy|arc-challenge|gpqa|gpqa-constrained|codesota|pl|en}" >&2; exit 2 ;;
+    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {serve-if|if-suite|ifbench|ifstruct|multi-if|download|serve8|serve4|serve|gpqa-probe|anti-smoke|anti-probe|anti-fit|ifeval|arc-easy|arc-challenge|gpqa|gpqa-constrained|codesota|pl|en}" >&2; exit 2 ;;
 esac
