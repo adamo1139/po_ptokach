@@ -3,7 +3,9 @@ import argparse
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
+import time
 import tempfile
 from urllib.request import Request, urlopen
 
@@ -57,7 +59,34 @@ def probe(url):
         raise SystemExit("No separate reasoning returned. Check the serve-if server.")
 
 
+def run_recipe(cmd, dest, env):
+    # The recipe starts bash -> uv -> Python workers. Keep the entire tree
+    # separate from the terminal, the vLLM server and other GPU jobs.
+    proc = subprocess.Popen(cmd, cwd=dest, env=env, start_new_session=True)
+    try:
+        status = proc.wait()
+        if status:
+            raise subprocess.CalledProcessError(status, cmd)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            for _ in range(30):
+                proc.poll()
+                os.killpg(proc.pid, 0)
+                time.sleep(0.1)
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        raise
+
+
+def terminate(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 def main():
+    signal.signal(signal.SIGTERM, terminate)
     parser = argparse.ArgumentParser()
     parser.add_argument("task", choices=(*TASKS, "if-suite"))
     parser.add_argument("--model", required=True)
@@ -90,8 +119,11 @@ def main():
         if args.limit:
             cmd.extend(["--limit", str(args.limit)])
         print(f"Running {task} with {args.workers} workers")
-        subprocess.run(cmd, cwd=dest, env=env, check=True)
+        run_recipe(cmd, dest, env)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit(130)
