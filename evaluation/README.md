@@ -169,7 +169,9 @@ for a smoke test. Both commands default to port 8001. Set PORT on both to change
 The suite uses the local merged ftpo-en-77k-full-3ep checkpoint and the LFM3
 reasoning recipes at Fabryka commit 3e27f7a089c3738dbaca8ead7bc234436f6c861b.
 It uses 128 workers, temperature 0.6, top_p 0.95 and 32768 generated tokens per
-turn. The server separates reasoning from the scored answer. The launcher
+turn. We use the same qwen3 parser configuration as serve4 in place of
+Fabryka’s deepseek_r1. A chat probe checks for separate reasoning and a
+complete final answer before the benchmark starts. The launcher
 changes model names, routes NLTK data to private storage, and extends IFBench's
 300-second request timeout for slow generations. Scorers run unchanged.
 Each invocation stages independent harnesses under eval/results/fabryka-ftpo-full-*.

@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 
 REV = "3e27f7a089c3738dbaca8ead7bc234436f6c861b"
 TASKS = ("ifbench", "ifstruct", "multi-if")
-ALIAS = "pica77k"
+ALIAS = "pica77kq3"
 LABEL = "loopy-pica-ftpo-full"
 
 
@@ -42,11 +42,17 @@ sed -Ei 's/(timeout[[:space:]]*=[[:space:]]*)300([^0-9]|$)/\\13600\\2/g' generat
 
 def probe(url):
     body = dict(model=ALIAS, messages=[dict(role="user", content="What is 17 times 23?")],
-                temperature=0.6, max_tokens=256)
+                temperature=0.6, max_tokens=2048)
     req = Request(url + "/chat/completions", data=json.dumps(body).encode(),
                   headers={"Content-Type": "application/json"})
     with urlopen(req, timeout=180) as response:
-        message = json.load(response)["choices"][0]["message"]
+        choice = json.load(response)["choices"][0]
+    message = choice["message"]
+    answer = (message.get("content") or "").strip()
+    if choice.get("finish_reason") != "stop" or not answer or any(
+        tag in answer for tag in ("<think>", "</think>")
+    ):
+        raise SystemExit("Probe did not produce a clean, complete final answer. Check serve-if.")
     if not (message.get("reasoning") or message.get("reasoning_content") or "").strip():
         raise SystemExit("No separate reasoning returned. Check the serve-if server.")
 
@@ -67,7 +73,7 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="fabryka-ftpo-full-", dir=Path.cwd() / "results")).resolve()
     print(root)
     (root / "run.json").write_text(json.dumps(dict(vars(args), revision=REV, alias=ALIAS,
-        parser="deepseek_r1", ifbench_timeout_seconds=3600), indent=2))
+        parser="qwen3", ifbench_timeout_seconds=3600), indent=2))
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
     if not runtime.is_dir() or runtime.stat().st_uid != os.getuid():
         runtime = Path.home()
