@@ -14,6 +14,9 @@ replicas=1
 if [[ ${1:-} == serve8 ]]; then
     export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     replicas=8
+elif [[ ${1:-} == serve4 ]]; then
+    export CUDA_VISIBLE_DEVICES=4,5,6,7
+    replicas=4
 elif [[ ${1:-} == anti-fit || ${1:-} == anti-smoke ]]; then
     export CUDA_VISIBLE_DEVICES=${ANTI_GPUS:-0,1,2,3,4,5,6,7}
     export NCCL_P2P_LEVEL=${NCCL_P2P_LEVEL:-SYS}
@@ -28,7 +31,7 @@ case ${PICA_VERSION:-v1} in
     v1) ;;
     ftpo-full)
         case ${1:-} in
-            serve|serve8|ifeval|gpqa) ;;
+            serve|serve4|serve8|codesota|en|ifeval|gpqa) ;;
             *) echo "Unsupported ftpo-full command" >&2; exit 2 ;;
         esac
         model=$(realpath "$here/../runs/ftpo-en-77k-full-3ep")
@@ -41,7 +44,7 @@ case ${PICA_VERSION:-v1} in
         ;;
     v2|ftpo|ftpo-hard)
         case ${1:-} in
-            serve|serve8|ifeval|gpqa|gpqa-constrained|gpqa-probe|download) ;;
+            serve|serve4|serve8|codesota|en|ifeval|gpqa|gpqa-constrained|gpqa-probe|download) ;;
             *) echo "Unsupported $PICA_VERSION command" >&2; exit 2 ;;
         esac
         [[ ${ANTIDOOM:-0} != 1 ]] || { echo "Unset ANTIDOOM for $PICA_VERSION" >&2; exit 2; }
@@ -128,7 +131,7 @@ PYTHON
         exec python -u "$here/../anti/collect.py" "${1#anti-}" "$model" "$revision" "$train_python" \
             --out "$anti_out" --port "${PORT:-8000}" ${WORKERS:+--workers "$WORKERS"} --target "${PAIRS:-20000}"
         ;;
-    serve|serve8)
+    serve|serve4|serve8)
         if [[ ! -x .serve/bin/vllm ]]; then
             [[ -x .serve/bin/python ]] || uv venv --python 3.12 .serve
             source .serve/bin/activate
@@ -188,7 +191,7 @@ PYTHON
             export PYTHONPATH=$work/pairs-deps
         fi
         exec "$train_python" "$here/pairs.py" "$1" --model "$model" --revision "$revision" \
-            --out "$work/results/independent-$1.json"
+            --out "$work/results/independent-${PICA_VERSION:-v1}-$1.json"
         ;;
     codesota)
         [[ -d "$suite/.git" ]] || git clone --depth 1 https://github.com/slayerlabs/benchmarks-fabryka-ai.git "$suite"
@@ -212,7 +215,10 @@ PY
         python -m codesota.runner --help | tee "$work/results/runner-help.txt"
         helpfile=$work/results/runner-help.txt
         tasks=multiblimp-pl,social-iqa,arc-challenge,piqa,arc-easy,medmcqa,mathqa,hellaswag,pubmedqa,wikitext-2
-        options=(--model "$model" --revision "$revision" --out "$work/results/codesota")
+        destination="$work/results/codesota-${PICA_VERSION:-v1}-$(date -u +%Y%m%d-%H%M%S)"
+        mkdir -p "$destination"
+        git rev-parse HEAD > "$destination/revision.txt"
+        options=(--model "$model" --revision "$revision" --out "$destination")
         if grep -q -- '--batch-size' "$helpfile"; then
             options+=(--batch-size 16)
         else
@@ -224,8 +230,8 @@ PY
         if grep -q -- '--device ' "$helpfile"; then
             options+=(--device cuda)
         fi
-        printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$work/results/command.txt"
-        python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$work/results/runner.log"
+        printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$destination/command.txt"
+        python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$destination/runner.log"
         ;;
-    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {download|serve8|serve|gpqa-probe|anti-smoke|anti-probe|anti-fit|ifeval|gpqa|gpqa-constrained|codesota|pl|en}" >&2; exit 2 ;;
+    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {download|serve8|serve4|serve|gpqa-probe|anti-smoke|anti-probe|anti-fit|ifeval|gpqa|gpqa-constrained|codesota|pl|en}" >&2; exit 2 ;;
 esac
