@@ -219,6 +219,14 @@ PYTHON
             )
             python -c 'from transformers import Lfm3ForCausalLM'
         fi
+        if ! python -c 'from lm_eval.models.huggingface import HFLM'; then
+            (
+                cd "$work"
+                uv --no-config pip install --python "$VIRTUAL_ENV/bin/python" \
+                    --only-binary=:all: --target "$lfm3_deps" --no-deps 'peft==0.21.2'
+            )
+            python -c 'from lm_eval.models.huggingface import HFLM'
+        fi
         python - <<'PY'
 import torch
 from transformers import Lfm3ForCausalLM
