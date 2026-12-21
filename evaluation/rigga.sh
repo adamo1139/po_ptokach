@@ -234,7 +234,10 @@ PY
         destination="$work/results/codesota-${PICA_VERSION:-v1}-$(date -u +%Y%m%d-%H%M%S)"
         mkdir -p "$destination"
         git rev-parse HEAD > "$destination/revision.txt"
-        options=(--model "$model" --revision "$revision" --out "$destination")
+        options=(--model "$model" --out "$destination")
+        if [[ ! -d "$model" ]]; then
+            options+=(--revision "$revision")
+        fi
         if grep -q -- '--batch-size' "$helpfile"; then
             options+=(--batch-size 16)
         else
