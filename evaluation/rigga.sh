@@ -202,7 +202,7 @@ PYTHON
         # Older CodeSOTA locks predate native Lfm3ForCausalLM.
         lfm3_deps="$work/codesota-lfm3-deps"
         export PYTHONPATH="$lfm3_deps${PYTHONPATH:+:$PYTHONPATH}"
-        if ! python -c 'import torch; from transformers import Lfm3ForCausalLM; import numpy; assert int(numpy.__version__.split('.')[0]) < 2 or int(numpy.__version__.split('.')[1]) < 3; assert torch.cuda.is_available()'; then
+        if ! python -c 'import torch; from transformers import Lfm3ForCausalLM; import numpy; from packaging.version import Version; assert Version("1.22.4") <= Version(numpy.__version__) < Version("2.3"); assert torch.cuda.is_available()'; then
             # Install outside the upstream checkout so its dependency pins do
             # not apply to the LFM3 compatibility layer.
             codesota_python=$(command -v python)
