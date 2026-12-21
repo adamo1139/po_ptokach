@@ -219,13 +219,13 @@ PYTHON
             )
             python -c 'from transformers import Lfm3ForCausalLM'
         fi
-        if ! python -c 'from lm_eval.models.huggingface import HFLM'; then
+        if ! python "$here/codesota_entry.py" --check-import; then
             (
                 cd "$work"
                 uv --no-config pip install --python "$VIRTUAL_ENV/bin/python" \
                     --only-binary=:all: --target "$lfm3_deps" --no-deps 'peft==0.21.2'
             )
-            python -c 'from lm_eval.models.huggingface import HFLM'
+            python "$here/codesota_entry.py" --check-import
         fi
         python - <<'PY'
 import torch
@@ -235,8 +235,8 @@ if not torch.cuda.is_available():
 print(torch.__version__, torch.cuda.get_device_name(0))
 PY
         uv pip freeze > "$work/results/environment.txt"
-        python -m codesota.runner --list | tee "$work/results/catalog.txt"
-        python -m codesota.runner --help | tee "$work/results/runner-help.txt"
+        python "$here/codesota_entry.py" --list | tee "$work/results/catalog.txt"
+        python "$here/codesota_entry.py" --help | tee "$work/results/runner-help.txt"
         helpfile=$work/results/runner-help.txt
         tasks=multiblimp-pl,social-iqa,arc-challenge,piqa,arc-easy,medmcqa,mathqa,hellaswag,pubmedqa,wikitext-2
         destination="$work/results/codesota-${PICA_VERSION:-v1}-$(date -u +%Y%m%d-%H%M%S)"
@@ -257,8 +257,8 @@ PY
         if grep -q -- '--device ' "$helpfile"; then
             options+=(--device cuda)
         fi
-        printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$destination/command.txt"
-        python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$destination/runner.log"
+        printf '%q ' python "$here/codesota_entry.py" --benchmarks "$tasks" "${options[@]}" > "$destination/command.txt"
+        python "$here/codesota_entry.py" --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$destination/runner.log"
         ;;
     *) echo "Usage: GPU=0 bash evaluation/rigga.sh {download|serve8|serve4|serve|gpqa-probe|anti-smoke|anti-probe|anti-fit|ifeval|gpqa|gpqa-constrained|codesota|pl|en}" >&2; exit 2 ;;
 esac
