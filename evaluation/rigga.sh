@@ -201,7 +201,17 @@ PYTHON
         source .venv/bin/activate
         # Older CodeSOTA locks predate native Lfm3ForCausalLM.
         if ! python -c 'from transformers import Lfm3ForCausalLM'; then
-            uv pip install --only-binary=:all: 'transformers==5.24.1'
+            # Install outside the upstream checkout so its dependency pins do
+            # not apply to the LFM3 compatibility layer.
+            codesota_python=$(command -v python)
+            lfm3_deps="$work/codesota-lfm3-deps"
+            (
+                cd "$work"
+                uv --no-config pip install --python "$codesota_python" \
+                    --only-binary=:all: --target "$lfm3_deps" 'transformers==5.24.1'
+            )
+            export PYTHONPATH="$lfm3_deps${PYTHONPATH:+:$PYTHONPATH}"
+            python -c 'from transformers import Lfm3ForCausalLM'
         fi
         python - <<'PY'
 import torch
