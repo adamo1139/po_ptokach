@@ -200,17 +200,23 @@ PYTHON
         uv sync --extra eval --python 3.12
         source .venv/bin/activate
         # Older CodeSOTA locks predate native Lfm3ForCausalLM.
-        if ! python -c 'from transformers import Lfm3ForCausalLM'; then
+        lfm3_deps="$work/codesota-lfm3-deps"
+        export PYTHONPATH="$lfm3_deps${PYTHONPATH:+:$PYTHONPATH}"
+        if ! python -c 'import torch; from transformers import Lfm3ForCausalLM; import numpy; assert int(numpy.__version__.split('.')[0]) < 2 or int(numpy.__version__.split('.')[1]) < 3; assert torch.cuda.is_available()'; then
             # Install outside the upstream checkout so its dependency pins do
             # not apply to the LFM3 compatibility layer.
             codesota_python=$(command -v python)
-            lfm3_deps="$work/codesota-lfm3-deps"
             (
                 cd "$work"
                 uv --no-config pip install --python "$codesota_python" \
-                    --only-binary=:all: --target "$lfm3_deps" 'transformers==5.24.1'
+                    --only-binary=:all: --target "$lfm3_deps" --upgrade \
+                    'transformers==5.24.1' 'numpy>=1.22.4,<2.3'
+                if ! PYTHONPATH="$lfm3_deps" python -c 'import torch; assert torch.cuda.is_available()'; then
+                    uv --no-config pip install --python "$codesota_python" \
+                        --only-binary=:all: --target "$lfm3_deps" \
+                        --index-url https://download.pytorch.org/whl/cu132 'torch==2.14.1+cu132'
+                fi
             )
-            export PYTHONPATH="$lfm3_deps${PYTHONPATH:+:$PYTHONPATH}"
             python -c 'from transformers import Lfm3ForCausalLM'
         fi
         python - <<'PY'
