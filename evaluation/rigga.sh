@@ -26,6 +26,19 @@ pin=model-revision
 expected=9f5bc26794a89c772cc2b774aae17134bd09c75e09cedf8317343387044cebac
 case ${PICA_VERSION:-v1} in
     v1) ;;
+    ftpo-full)
+        case ${1:-} in
+            serve|serve8|ifeval|gpqa) ;;
+            *) echo "Unsupported ftpo-full command" >&2; exit 2 ;;
+        esac
+        model=$(realpath "$here/../runs/ftpo-en-77k-full-3ep")
+        [[ -s "$model/model.safetensors" && -s "$model/config.json" ]] || {
+            echo "Missing final merged checkpoint at $model" >&2; exit 1;
+        }
+        pin=
+        WORKERS=${WORKERS:-198}
+        MAX_TOKENS=${MAX_TOKENS:-40000}
+        ;;
     v2|ftpo|ftpo-hard)
         case ${1:-} in
             serve|serve8|ifeval|gpqa|gpqa-constrained|gpqa-probe|download) ;;
@@ -55,7 +68,7 @@ case ${PICA_VERSION:-v1} in
             expected=5fc2b895436a09fbd162c9195f029f0cfdde4e4c328a09de5bce1285e548ced1
         fi
         ;;
-    *) echo "Use PICA_VERSION=v1, v2, ftpo or ftpo-hard" >&2; exit 2 ;;
+    *) echo "Use PICA_VERSION=v1, v2, ftpo ftpo-hard or ftpo-full" >&2; exit 2 ;;
 esac
 train_python=$here/../.venv-train/bin/python
 suite=$work/benchmarks-fabryka-ai
@@ -65,7 +78,7 @@ if [[ ! -x "$train_python" ]]; then
     echo "Missing trainer/.venv-train. Run from the trainer checkout on rigga." >&2
     exit 1
 fi
-if [[ ! -s "$pin" ]]; then
+if [[ -n "$pin" && ! -s "$pin" ]]; then
     "$train_python" - "$model" "$expected" "$pin" <<'PY'
 from huggingface_hub import HfApi
 from pathlib import Path
@@ -77,7 +90,12 @@ if not weights.lfs or weights.lfs.sha256!=sys.argv[2]:
 Path(sys.argv[3]).write_text(info.sha+"\n")
 PY
 fi
-revision=$(cat "$pin")
+revision=main
+model_revision_args=()
+if [[ -n "$pin" ]]; then
+    revision=$(cat "$pin")
+    model_revision_args=(--revision "$revision" --tokenizer-revision "$revision")
+fi
 anti_out=$work/loopy-pica-antidoom
 if [[ ${ANTIDOOM:-0} == 1 ]]; then
     [[ -s "$anti_out/ftpo.json" ]] || { echo "Missing AntiDoom checkpoint" >&2; exit 1; }
@@ -123,7 +141,7 @@ import torch
 if torch.cuda.device_count() != int(sys.argv[1]):
     raise SystemExit(f"Expected {sys.argv[1]} CUDA devices, saw {torch.cuda.device_count()}")
 PY
-        exec vllm serve "$model" --revision "$revision" --tokenizer-revision "$revision" \
+        exec vllm serve "$model" "${model_revision_args[@]}" \
           --data-parallel-size "$replicas" --tensor-parallel-size 1 --api-server-count 1 \
           --host 127.0.0.1 --port "${PORT:-8000}" --dtype bfloat16 \
           --generation-config vllm --max-model-len "${MAX_LEN:-73728}" --gpu-memory-utilization 0.80 --enforce-eager \
