@@ -43,7 +43,38 @@ def gpqa_rows():
     return rows, hashlib.sha256(raw).hexdigest()
 
 
-def gpqa_choice(response, prompt):
+ARC_SPLITS = {"arc-easy": ("ARC-Easy", 2376), "arc-challenge": ("ARC-Challenge", 1172)}
+
+
+def arc_rows(dataset, expected):
+    rows = []
+    for item in dataset:
+        choices = item["choices"]["text"]
+        labels = item["choices"]["label"]
+        if not 2 <= len(choices) <= 26 or len(choices) != len(labels):
+            raise ValueError(f"Unexpected options for {item['id']}")
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[: len(choices)]
+        options = "\n".join(
+            f"{letter}. {choice}" for letter, choice in zip(letters, choices)
+        )
+        prompt = (
+            f"{item['question']}\n\n{options}\n\n"
+            f"Give only the correct letter ({', '.join(letters)}) in your final answer."
+        )
+        rows.append(
+            dict(
+                prompt=prompt,
+                gold=letters[labels.index(item["answerKey"])],
+                letters=letters,
+                dataset_id=item["id"],
+            )
+        )
+    if len(rows) != expected or len({row["dataset_id"] for row in rows}) != expected:
+        raise ValueError("Unexpected ARC test split")
+    return rows
+
+
+def gpqa_choice(response, prompt, letters="ABCD"):
     """Match only an explicit final line or a single copied option."""
     text = response.strip()
     if not text:
@@ -55,11 +86,11 @@ def gpqa_choice(response, prompt):
         r"\\boxed\{([A-D])\}",
         r"([A-D])[.)]?",
     ):
-        match = re.fullmatch(pattern, last, re.I)
+        match = re.fullmatch(pattern.replace("[A-D]", f"[{letters}]"), last, re.I)
         if match:
             return match[1].upper()
     if (
-        re.fullmatch(r"[A-D]\. .+", text)
+        re.fullmatch(rf"[{letters}]\. .+", text)
         and text in prompt.rsplit("\n\n", 2)[-2].splitlines()
     ):
         return text[0]
@@ -68,8 +99,9 @@ def gpqa_choice(response, prompt):
 
 def grade_gpqa(result, row):
     answer = result["response"]
-    strict = re.fullmatch(r"([A-D])[.)]?", answer, re.I)
-    choice = gpqa_choice(answer, row["prompt"])
+    letters = row.get("letters", "ABCD")
+    strict = re.fullmatch(rf"([{letters}])[.)]?", answer, re.I)
+    choice = gpqa_choice(answer, row["prompt"], letters)
     return dict(
         choice=choice,
         correct=choice == row["gold"],
@@ -301,7 +333,7 @@ def main():
     from transformers import AutoTokenizer
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("task", choices=["ifeval", "gpqa"])
+    parser.add_argument("task", choices=["ifeval", "gpqa", *ARC_SPLITS])
     parser.add_argument("model")
     parser.add_argument("revision")
     parser.add_argument("--port", type=int, default=8000)
@@ -344,6 +376,19 @@ def main():
             or sum(len(r["instruction_id_list"]) for r in rows) != 834
         ):
             raise ValueError("Expected 541 IFEval prompts and 834 instructions")
+    elif a.task in ARC_SPLITS:
+        from datasets import load_dataset
+        from huggingface_hub import HfApi
+
+        a.dataset = "allenai/ai2_arc"
+        a.dataset_revision = HfApi().dataset_info(a.dataset).sha
+        config, expected = ARC_SPLITS[a.task]
+        rows = arc_rows(
+            load_dataset(a.dataset, config, split="test", revision=a.dataset_revision),
+            expected,
+        )
+        if a.limit is None:
+            a.limit = 40000
     else:
         rows, a.dataset_sha256 = gpqa_rows()
         a.dataset_url = GPQA_URL
@@ -427,7 +472,7 @@ def main():
             for future in bar:
                 i = futures[future]
                 result = dict(index=i, prompt=rows[i]["prompt"], **future.result())
-                if a.task == "gpqa":
+                if a.task != "ifeval":
                     result.update(grade_gpqa(result, rows[i]))
                 results.append(result)
                 if a.anti_probe:

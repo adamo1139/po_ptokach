@@ -31,7 +31,7 @@ case ${PICA_VERSION:-v1} in
     v1) ;;
     ftpo-full)
         case ${1:-} in
-            serve|serve4|serve8|codesota|en|ifeval|gpqa) ;;
+            serve|serve4|serve8|codesota|en|ifeval|arc-easy|arc-challenge|gpqa) ;;
             *) echo "Unsupported ftpo-full command" >&2; exit 2 ;;
         esac
         model=$(realpath "$here/../runs/ftpo-en-77k-full-3ep")
@@ -44,7 +44,7 @@ case ${PICA_VERSION:-v1} in
         ;;
     v2|ftpo|ftpo-hard)
         case ${1:-} in
-            serve|serve4|serve8|codesota|en|ifeval|gpqa|gpqa-constrained|gpqa-probe|download) ;;
+            serve|serve4|serve8|codesota|en|ifeval|arc-easy|arc-challenge|gpqa|gpqa-constrained|gpqa-probe|download) ;;
             *) echo "Unsupported $PICA_VERSION command" >&2; exit 2 ;;
         esac
         [[ ${ANTIDOOM:-0} != 1 ]] || { echo "Unset ANTIDOOM for $PICA_VERSION" >&2; exit 2; }
@@ -151,7 +151,7 @@ PY
           --reasoning-parser qwen3 --reasoning-config '{"reasoning_start_str":"<think>","reasoning_end_str":"</think>"}' \
           --enable-auto-tool-choice --tool-call-parser qwen3_coder
         ;;
-    ifeval|gpqa|gpqa-constrained)
+    ifeval|arc-easy|arc-challenge|gpqa|gpqa-constrained)
         [[ -x .judge/bin/python ]] || uv venv --python 3.12 .judge
         source .judge/bin/activate
         uv pip install 'transformers==5.24.1' tqdm 'jinja2>=3.1.6'
@@ -177,6 +177,7 @@ if not nltk.download("punkt_tab", download_dir=os.environ["NLTK_DATA"], raise_on
 nltk.sent_tokenize("First sentence. Second sentence.")
 PYTHON
         fi
+        if [[ $1 == arc-* ]]; then uv pip install datasets; fi
         task=("$1")
         if [[ $1 == gpqa-constrained ]]; then
             task=(gpqa --constrained)
@@ -263,5 +264,5 @@ PY
         printf '%q ' python -m codesota.runner --benchmarks "$tasks" "${options[@]}" > "$destination/command.txt"
         python -m codesota.runner --benchmarks "$tasks" "${options[@]}" 2>&1 | tee "$destination/runner.log"
         ;;
-    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {download|serve8|serve4|serve|gpqa-probe|anti-smoke|anti-probe|anti-fit|ifeval|gpqa|gpqa-constrained|codesota|pl|en}" >&2; exit 2 ;;
+    *) echo "Usage: GPU=0 bash evaluation/rigga.sh {download|serve8|serve4|serve|gpqa-probe|anti-smoke|anti-probe|anti-fit|ifeval|arc-easy|arc-challenge|gpqa|gpqa-constrained|codesota|pl|en}" >&2; exit 2 ;;
 esac
