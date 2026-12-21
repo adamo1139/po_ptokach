@@ -161,7 +161,7 @@ accuracy and loop counts together.
 
 ### Fabryka instruction-following suite on rigga
 
-From the trainer checkout run `bash evaluation/rigga.sh serve-if` on GPUs 4–7.
+From the trainer checkout run `bash evaluation/rigga.sh serve-if` on GPUs 0–7 (eight replicas).
 Once ready, run `bash evaluation/rigga.sh if-suite` in another terminal.
 Use `ifbench`, `ifstruct` or `multi-if` individually, or append `--limit 5`
 for a smoke test. Both commands default to port 8001. Set PORT on both to change it.

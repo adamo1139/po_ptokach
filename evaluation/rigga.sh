@@ -11,10 +11,10 @@ export CUDA_CACHE_PATH=$root/.cache/cuda TRITON_CACHE_DIR=$root/.cache/triton
 export TORCHINDUCTOR_CACHE_DIR=$root/.cache/inductor
 export OMP_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false
 replicas=1
-if [[ ${1:-} == serve8 ]]; then
+if [[ ${1:-} == serve8 || ${1:-} == serve-if ]]; then
     export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     replicas=8
-elif [[ ${1:-} == serve4 || ${1:-} == serve-if ]]; then
+elif [[ ${1:-} == serve4 ]]; then
     export CUDA_VISIBLE_DEVICES=4,5,6,7
     replicas=4
 elif [[ ${1:-} == anti-fit || ${1:-} == anti-smoke ]]; then
@@ -160,7 +160,7 @@ PY
         reasoning_args=(--reasoning-parser qwen3 --reasoning-config '{"reasoning_start_str":"<think>","reasoning_end_str":"</think>"}')
         if [[ $1 == serve-if ]]; then
             exec vllm serve "$model" --served-model-name pica77kq3 \
-              --data-parallel-size 4 --tensor-parallel-size 1 --api-server-count 1 \
+              --data-parallel-size "$replicas" --tensor-parallel-size 1 --api-server-count 1 \
               --host 127.0.0.1 --port "$PORT" --dtype bfloat16 --max-model-len 65536 \
               --gpu-memory-utilization 0.80 --enforce-eager "${reasoning_args[@]}" \
               --generation-config vllm --override-generation-config '{"top_p":0.95}' --seed 0
