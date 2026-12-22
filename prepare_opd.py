@@ -111,6 +111,19 @@ def language_ok(users, lang, lid):
     )
 
 
+def prompt_tokenizer(path):
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(str(path))
+    if hasattr(tok, "compile"):
+        tok.truncation = None
+        tok.padding = None
+        return tok.compile()
+    tok.no_truncation()
+    tok.no_padding()
+    return tok
+
+
 def exclusions(tok, manifests):
     prompts = set()
     index_previous(SFT, manifests, prompts)
@@ -228,7 +241,6 @@ def collect(rows, lang, count, path, tok, lid, seen):
 def main():
     import fasttext
     from huggingface_hub import HfApi, hf_hub_download
-    from tokenizers import Tokenizer
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, default=Path("data/opd-40k"))
@@ -276,9 +288,7 @@ def main():
     ):
         raise ValueError("Prior prompt hashes require matching tokenizer")
     info["exclusion_tokenizer_sha256"] = checksum(tokenizer)
-    tok = Tokenizer.from_file(str(tokenizer))
-    tok.no_truncation()
-    tok.no_padding()
+    tok = prompt_tokenizer(tokenizer)
     lid = fasttext.load_model(
         hf_hub_download("HPLT/OpenLID-v3", "openlid-v3.bin", revision=LID_REV)
     )

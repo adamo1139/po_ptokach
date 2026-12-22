@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from prepare_opd import chain, collect, prefixes
+from prepare_opd import chain, collect, prefixes, prompt_tokenizer
 
 
 def dialog(text="first"):
@@ -20,6 +20,18 @@ def dialog(text="first"):
 
 
 class TestChains(unittest.TestCase):
+    def test_prompt_tokenizer(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tokenizer.json"
+            path.write_text(
+                '{"model":{"type":"WordLevel","vocab":{"hello":0},"unk_token":"hello"}}'
+            )
+            tok = prompt_tokenizer(path)
+            self.assertEqual(
+                tok.encode("hello", add_special_tokens=False).ids,
+                [tok.token_to_id("hello")],
+            )
+
     def test_prefixes(self):
         rec = chain(dialog())
         first, second = prefixes(rec)
