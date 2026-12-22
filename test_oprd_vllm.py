@@ -1,9 +1,11 @@
 import os
 from types import SimpleNamespace
 import unittest
+
+import torch
 from unittest.mock import Mock, call, patch
 
-from oprd_vllm import generate, worker_env, embedding_digest
+from oprd_vllm import export_weights, generate, worker_env, embedding_digest
 from train_oprd import SAMPLING, batches, rollout_layout
 
 
@@ -103,6 +105,21 @@ class RolloutTests(unittest.TestCase):
         self.engine.generate.return_value.reverse()
         with self.assertRaisesRegex(RuntimeError, "prompt"):
             self.run_step()
+
+    def test_invalid_late_weight_exports_no_handles(self):
+        student = torch.nn.Sequential(
+            torch.nn.Linear(2, 2, dtype=torch.bfloat16), torch.nn.Linear(2, 2)
+        )
+        with (
+            patch(
+                "torch.cuda.get_device_properties",
+                return_value=SimpleNamespace(uuid="gpu"),
+            ),
+            patch("torch.multiprocessing.reductions.reduce_tensor") as reduce,
+            self.assertRaisesRegex(ValueError, "1.weight.*float32"),
+        ):
+            export_weights(student, torch.device("cpu"))
+        reduce.assert_not_called()
 
     def test_isolated_worker(self):
         with patch.dict(

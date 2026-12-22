@@ -69,9 +69,16 @@ def export_weights(student, device):
     uuid = str(torch.cuda.get_device_properties(device).uuid)
     info = dict(names=[], dtype_names=[], shapes=[], ipc_handles=[])
     # named_parameters deduplicates the tied embedding / LM head.
-    for name, p in student.named_parameters():
+    # Validate the whole model before creating any IPC references. A failure
+    # halfway through export leaves handles that no consumer can release.
+    params = list(student.named_parameters())
+    for name, p in params:
         if p.device != device or p.dtype != torch.bfloat16 or not p.is_contiguous():
-            raise ValueError(f"Expected contiguous local BF16 parameter {name}")
+            raise ValueError(
+                f"Expected contiguous BF16 parameter {name} on {device}, "
+                f"got {p.dtype} on {p.device}, shape={p.shape}, stride={p.stride()}"
+            )
+    for name, p in params:
         info["names"].append(name)
         info["dtype_names"].append("bfloat16")
         info["shapes"].append(list(p.shape))
@@ -111,6 +118,11 @@ class Client:
         torch.cuda.synchronize(device)
         torch.cuda.empty_cache()
         info = export_weights(student, device)
+        if self.verify or os.getenv("OPRD_TRACE") == "1":
+            print(
+                f"vLLM step {step} exported {len(info['names'])} IPC handles",
+                flush=True,
+            )
         digest = embedding_digest(student) if self.verify else None
         self.conn.send((step, info, prompts, digest))
         version, responses, timings = self.receive()

@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 import torch.distributed as dist
+from torch.distributed.elastic.multiprocessing.errors import record
 from torch.nn.parallel import DistributedDataParallel as DDP
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 
@@ -304,6 +305,7 @@ def save_model(student, tok, destination):
         Path(tmp).rename(destination)
 
 
+@record
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("data/opd-40k"))
