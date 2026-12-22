@@ -126,3 +126,10 @@ class Arena(unittest.TestCase):
             "log": dict(benchmark="arc-challenge", score=49.83, observation={}),
         }
         self.assertEqual(lb.metrics(reports), {"arc_challenge": 49.83})
+
+    def test_instruction_scores_in_entry(self):
+        reports = {
+            "multi-if-run": dict(benchmark="Multi-IF", score=60.27),
+            "ifstruct-run": dict(benchmark="IFStruct", score=33.85, api_errors=6),
+        }
+        self.assertEqual(lb.metrics(reports), {"multi_if": 60.27, "ifstruct": 33.85})

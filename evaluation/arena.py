@@ -459,8 +459,10 @@ def metrics(reports):
             )
         elif key == "gpqa-thinking-20261221-143625":
             values["gpqa_diamond"] = round(r["score"], 2)
-        elif name in ("multiblimp-pl", "arc-challenge") and "observation" in r:
-            field = name.replace("-", "_")
+        elif name in ("Multi-IF", "IFStruct") or (
+            name in ("multiblimp-pl", "arc-challenge") and "observation" in r
+        ):
+            field = name.lower().replace("-", "_")
             score = round(r["score"], 2)
             check(
                 field not in values or score == values[field],
@@ -531,6 +533,16 @@ output = llm.generate([dict(prompt_token_ids=ids)], params)[0].outputs[0].text
 print(output.partition('</think>')[2].strip())
 """
     name = repo.split("/")[1]
+    caveats = []
+    for report in reports.values():
+        if report["benchmark"] == "IFStruct" and report.get("api_errors"):
+            caveats.append(
+                f"IFStruct provisional ({report['api_errors']} API errors counted as failures)."
+            )
+        if report["benchmark"] == "Multi-IF":
+            caveats.append(
+                "Multi-IF stragglers disconnected on turns 2 and 3. Failed turns and affected later turns counted as failures."
+            )
     entry = dict(
         id=re.sub("[^a-z0-9]+", "-", name.lower()).strip("-"),
         name=name,
@@ -545,7 +557,8 @@ print(output.partition('</think>')[2].strip())
         date=max(r["date"] for r in reports.values()),
         metrics=metrics(reports),
         sampler=sampler,
-        recipe_summary=f"LFM3-1.7B-Base, 2.5B SFT tokens, then three epochs of offline FTPO preference optimization on {training['train']} English records. Merged rank-{training['rank']} LoRA. Benchmark overlap unverified.",
+        recipe_summary=f"LFM3-1.7B-Base, 2.5B SFT tokens, then three epochs of offline FTPO preference optimization on {training['train']} English records. Merged rank-{training['rank']} LoRA. Benchmark overlap unverified."
+        + "".join(" " + note for note in caveats),
         inference_code=inference,
         sample_output=example["response"],
     )
