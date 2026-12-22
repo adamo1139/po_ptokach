@@ -179,3 +179,28 @@ changes model names, routes NLTK data to private storage, and extends IFBench's
 Each invocation stages independent harnesses under eval/results/fabryka-ftpo-full-*.
 Look in each task's results/ for summaries or out/limit/ for limited runs.
 Multi-IF uses a separate pinned Python environment in eval/.multi-if.
+
+## Post-Training Arena draft for the December FTPO run
+
+From the rigga trainer checkout, activate `.venv-train` and run
+`python evaluation/arena.py`. The exporter looks for the evaluated checkpoint
+under `runs/ftpo-en-77k-full-3ep` and results in `../eval/results`.
+It matches the local weights by SHA256 against public RockTheBoat Pica model
+metadata. Use `--repo OWNER/MODEL` to restrict the search and `--author` to
+override the default GitHub handle adamo1139. No model download is needed.
+
+Review `runs/arena/entry.json`, `provenance.json` and `results_*.json` before
+sharing. Use a fresh `--out` for another export. Nothing is posted.
+The draft uses the supplied Arena contract. RL denotes offline FTPO after
+SFT v2. The metrics include CodeSOTA ARC-Challenge acc_norm and prompt-level
+IFEval scores. Separate result files preserve other protocols and attempts.
+No agent panel score is inferred. The included sample is the saved final
+answer with the lowest completed IFEval index, independent of correctness.
+
+The proof files contain derived item scores where available. English BLiMP
+only has an aggregate. IFStruct counts API failures as wrong. Multi-IF
+includes interrupted requests and propagated failures. The two SFT v2
+comparisons are included when found. A complete matched baseline and
+SHA256 exclusion against every benchmark test split are undocumented.
+Ask the maintainers about eligibility before requesting inclusion. Keep
+the draft self-reported unless they accept stronger evidence.
