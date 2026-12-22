@@ -2,8 +2,10 @@ import os
 from types import SimpleNamespace
 import unittest
 
-import torch
 from unittest.mock import Mock, call, patch
+
+import torch
+from transformers import Lfm3Config, Lfm3ForCausalLM
 
 from oprd_vllm import export_weights, generate, worker_env, embedding_digest
 from train_oprd import SAMPLING, batches, rollout_layout
@@ -105,6 +107,46 @@ class RolloutTests(unittest.TestCase):
         self.engine.generate.return_value.reverse()
         with self.assertRaisesRegex(RuntimeError, "prompt"):
             self.run_step()
+
+    def test_lfm3_ipc_uses_checkpoint_gate_names(self):
+        student = Lfm3ForCausalLM(
+            Lfm3Config(
+                vocab_size=128,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=3,
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                head_dim=16,
+                layer_types=["conv", "full_attention", "sliding_attention"],
+                pad_token_id=0,
+                bos_token_id=1,
+                eos_token_id=2,
+                use_attention_gate=True,
+            )
+        ).bfloat16()
+        with (
+            patch(
+                "torch.cuda.get_device_properties",
+                return_value=SimpleNamespace(uuid="gpu"),
+            ),
+            patch(
+                "torch.multiprocessing.reductions.reduce_tensor",
+                side_effect=lambda t: (None, t.data_ptr()),
+            ),
+        ):
+            info = export_weights(student, torch.device("cpu"))
+        exported = dict(zip(info["names"], info["ipc_handles"], strict=True))
+        expected = dict(student.named_parameters())
+        for layer in (1, 2):
+            prefix = f"model.layers.{layer}.self_attn."
+            expected[prefix + "gate_proj.weight"] = expected.pop(
+                prefix + "g_proj.weight"
+            )
+        self.assertEqual(len(info["names"]), len(expected))
+        self.assertEqual(
+            exported, {k: {"gpu": p.data_ptr()} for k, p in expected.items()}
+        )
 
     def test_invalid_late_weight_exports_no_handles(self):
         student = torch.nn.Sequential(

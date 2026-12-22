@@ -79,7 +79,11 @@ def export_weights(student, device):
                 f"got {p.dtype} on {p.device}, shape={p.shape}, stride={p.stride()}"
             )
     for name, p in params:
-        info["names"].append(name)
+        # Undo Transformers' LFM3 checkpoint-to-module rename. vLLM's
+        # load_weights consumes checkpoint keys even during IPC updates.
+        info["names"].append(
+            name.replace(".self_attn.g_proj.", ".self_attn.gate_proj.")
+        )
         info["dtype_names"].append("bfloat16")
         info["shapes"].append(list(p.shape))
         info["ipc_handles"].append({uuid: reduce_tensor(p.detach())[1]})
