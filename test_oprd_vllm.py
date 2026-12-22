@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from oprd_vllm import generate, worker_env, embedding_digest
-from train_oprd import SAMPLING
+from train_oprd import SAMPLING, batches, rollout_layout
 
 
 class RolloutTests(unittest.TestCase):
@@ -64,6 +64,34 @@ class RolloutTests(unittest.TestCase):
                 ],
             )
             self.engine.reset_mock()
+
+    def test_resident_refreshes_without_sleep(self):
+        self.config["resident"] = True
+        for step in (1, 2):
+            _, _, times = self.run_step(step)
+            self.assertEqual(times[2], 0)
+            self.engine.collective_rpc.assert_any_call(
+                "update_weights", kwargs={"update_info": {"names": [str(step)]}}
+            )
+        self.assertEqual(self.engine.apply_model.call_count, 2)
+        self.engine.sleep.assert_not_called()
+        self.engine.wake_up.assert_not_called()
+
+    def test_resident_sharding(self):
+        rows = list(range(63))
+        seen = []
+        for rank in range(8):
+            workers, worker, active = rollout_layout("vllm-resident", 8, rank)
+            self.assertEqual((workers, worker, active), (4, rank // 2, bool(rank % 2)))
+            self.assertEqual(rollout_layout("vllm", 8, rank), (8, rank, True))
+            if active:
+                for local, n in batches(
+                    rows, 32, workers, worker, 42, [r + 1 for r in rows]
+                ):
+                    self.assertIn(n, (31, 32))
+                    self.assertTrue(1 <= len(local) <= 8)
+                    seen.extend(local)
+        self.assertCountEqual(seen, rows)
 
     def test_mismatch_before_decode(self):
         self.engine.apply_model.return_value = ["stale"]

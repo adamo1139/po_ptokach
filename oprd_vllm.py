@@ -1,4 +1,4 @@
-"""One persistent, local vLLM rollout engine per trainer GPU, in .serve.
+"""One persistent, local vLLM rollout engine per rollout GPU, in .serve.
 
 The trainer and vLLM use different Python environments. Only a private inherited
 socket carries control messages, tokens and CUDA IPC handles. Model storage
@@ -137,15 +137,25 @@ class Client:
 def generate(engine, params_cls, config, step, weights, prompts, digest):
     # The worker RPC interface avoids reliance on version-specific LLM wrappers.
     begin = time.perf_counter()
-    engine.wake_up(tags=["weights"])
+
+    def phase(name):
+        if config.get("verify") or os.getenv("OPRD_TRACE") == "1":
+            print(f"vLLM step {step} {name}", file=sys.stderr, flush=True)
+
+    resident = config.get("resident", False)
+    phase("refreshing weights")
+    if not resident:
+        engine.wake_up(tags=["weights"])
     engine.collective_rpc("start_weight_update")
     engine.collective_rpc("update_weights", kwargs={"update_info": weights})
     engine.collective_rpc("finish_weight_update")
+    phase("weights loaded")
     if digest is not None and engine.apply_model(embedding_digest) != [digest]:
         raise RuntimeError(
             f"vLLM embedding mismatch after weight refresh for step {step}"
         )
-    engine.wake_up(tags=["kv_cache"])
+    if not resident:
+        engine.wake_up(tags=["kv_cache"])
     ready = time.perf_counter()
     params = params_cls(
         **config["sampler"],
@@ -153,6 +163,7 @@ def generate(engine, params_cls, config, step, weights, prompts, digest):
         stop_token_ids=[config["eos"]],
         detokenize=False,
     )
+    phase("generating")
     results = engine.generate(
         [{"prompt_token_ids": p} for p in prompts], params, use_tqdm=False
     )
@@ -171,9 +182,15 @@ def generate(engine, params_cls, config, step, weights, prompts, digest):
                 f"Invalid vLLM completion: {out.finish_reason}, {len(ids)} tokens"
             )
         responses.append((ids, ids[-1] == config["eos"]))
+    phase("generation complete")
     done = time.perf_counter()
-    engine.sleep(level=2)
-    return step, responses, (ready - begin, done - ready, time.perf_counter() - done)
+    if not resident:
+        engine.sleep(level=2)
+    return (
+        step,
+        responses,
+        (ready - begin, done - ready, 0.0 if resident else time.perf_counter() - done),
+    )
 
 
 def serve(conn):
@@ -192,7 +209,7 @@ def serve(conn):
         generation_config="vllm",
         seed=config["seed"],
         enforce_eager=True,
-        enable_sleep_mode=True,
+        enable_sleep_mode=not config["resident"],
         enable_prefix_caching=False,
         max_model_len=config["context"],
         max_num_seqs=config["capacity"],
@@ -202,7 +219,8 @@ def serve(conn):
         weight_transfer_config={"backend": "ipc"},
     )
     engine.collective_rpc("init_weight_transfer_engine", kwargs={"init_info": {}})
-    engine.sleep(level=2)
+    if not config["resident"]:
+        engine.sleep(level=2)
     conn.send(("ok", vllm.__version__))
     expected = 1
     while True:
@@ -228,5 +246,7 @@ if __name__ == "__main__":
         try:
             serve(channel)
         except Exception:
-            channel.send(("error", traceback.format_exc()))
+            error = traceback.format_exc()
+            print(error, file=sys.stderr, flush=True)
+            channel.send(("error", error))
             raise

@@ -30,4 +30,7 @@ fi
 echo "Preparing student and teacher in the shared cache"
 python -u -c 'from train_oprd import prefetch; import sys; prefetch(sys.argv[1])' "$(cat "$pin")"
 export HF_HUB_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1
-exec torchrun --standalone --nproc-per-node="${#gpus[@]}" train_oprd.py --teacher-revision "$(cat "$pin")" "$@"
+mkdir -p runs/oprd-logs
+logs=$(mktemp -d runs/oprd-logs/run-XXXXXXXX)
+echo "Per-rank torchrun logs: $PWD/$logs"
+exec torchrun --log-dir "$PWD/$logs" --tee 3 --standalone --nproc-per-node="${#gpus[@]}" train_oprd.py --teacher-revision "$(cat "$pin")" "$@"

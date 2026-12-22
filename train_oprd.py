@@ -213,6 +213,13 @@ def conversation_denominator(row, counts):
     return counts[row[0]] * row[3]
 
 
+def rollout_layout(backend, world, rank):
+    # Stage 1 has more room for persistent rollout weights and the KV cache.
+    if backend == "vllm-resident":
+        return world // 2, rank // 2, rank % 2 == 1
+    return world, rank, True
+
+
 def batches(rows, batch, world, rank, seed, lengths=None):
     # Rebalance the tail without duplicating conversations across ranks.
     order = rows.copy()
@@ -311,7 +318,9 @@ def main():
     parser.add_argument("--save-every", type=int, default=100)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--smoke-tokens", type=int, default=32)
-    parser.add_argument("--rollout-backend", choices=("vllm", "hf"), default="vllm")
+    parser.add_argument(
+        "--rollout-backend", choices=("vllm", "vllm-resident", "hf"), default="vllm"
+    )
     parser.add_argument("--vllm-kv-mib", type=int, default=2048)
     parser.add_argument("--vllm-python", type=Path, default=Path(".serve/bin/python"))
     parser.add_argument("--no-wandb", action="store_true")
@@ -366,10 +375,13 @@ def main():
         rows = random.Random(args.seed).sample(rows, 2 * args.global_batch)
         args.max_new_tokens = min(args.smoke_tokens, args.max_new_tokens)
     engine = None
-    if args.rollout_backend == "vllm":
+    resident = args.rollout_backend == "vllm-resident"
+    workers, worker_id, active = rollout_layout(args.rollout_backend, world, rank)
+    capacity = math.ceil(args.global_batch / workers)
+    if active and args.rollout_backend != "hf":
         from oprd_vllm import Client
 
-        progress("Starting local vLLM worker and releasing its initial weights")
+        progress("Starting local vLLM worker")
         engine = Client(
             args.vllm_python,
             rank,
@@ -378,7 +390,8 @@ def main():
                 revision=REVISION,
                 seed=args.seed + rank,
                 context=args.context,
-                capacity=math.ceil(args.global_batch / world),
+                capacity=capacity,
+                resident=resident,
                 kv_mib=args.vllm_kv_mib,
                 verify=args.smoke,
                 sampler=SAMPLING,
@@ -387,6 +400,9 @@ def main():
             ),
         )
         progress(f"vLLM {engine.version} ready")
+    version = [engine.version if engine else None]
+    if resident:
+        dist.broadcast_object_list(version, src=1, device=device)
     student, teacher = load_models(args, device, tok)
     if args.context > min(m.config.max_position_embeddings for m in (teacher, student)):
         raise ValueError("Context exceeds model capacity")
@@ -427,7 +443,8 @@ def main():
         teacher=TEACHER,
         dataset={k: v for k, v in meta.items() if not k.startswith("teacher")},
         sampler=SAMPLING,
-        vllm_version=engine.version if engine else None,
+        vllm_version=version[0],
+        rollout_workers=workers,
         steps=steps,
         turns=len(rows),
         world=world,
@@ -455,17 +472,21 @@ def main():
 
                 run = wandb.init(project="loopy pica", job_type="oprd", config=report)
     for step, (local, n) in enumerate(
-        batches(rows, args.global_batch, world, rank, args.seed, lengths), 1
+        batches(rows, args.global_batch, workers, worker_id, args.seed, lengths), 1
     ):
         started = time.perf_counter()
+        if not active:
+            local = []
         prompts = [prompt(files, row, tok) for row in local]
-        if max(map(len, prompts)) + args.max_new_tokens > args.context:
+        if max(map(len, prompts), default=0) + args.max_new_tokens > args.context:
             raise ValueError(
                 f"Prompt exceeds context with generation reserve. Increase --context. Rows {local}"
             )
         if args.smoke or os.environ.get("OPRD_TRACE") == "1":
             progress("Generating student rollouts")
-        if engine is None:
+        if not active:
+            responses, engine_times = [], None
+        elif engine is None:
             responses = rollout(student, prompts, gen, device)
             engine_times = None
         else:
@@ -486,7 +507,7 @@ def main():
             ],
             pair,
             device,
-            math.ceil(args.global_batch / world),
+            capacity,
             args.context,
         )
         samples = [
@@ -530,14 +551,16 @@ def main():
                     (metrics[:6] / n).tolist(),
                 )
             )
-            if engine_times:
+            if args.rollout_backend != "hf":
                 log.update(
                     zip(
                         ("weight_sync_mean_s", "vllm_generate_mean_s", "sleep_mean_s"),
-                        (metrics[6:9] / world).tolist(),
+                        (metrics[6:9] / workers).tolist(),
                     )
                 )
             times = metrics[9:].tolist()
+            if resident:
+                times = times[1::2]
             elapsed = time.perf_counter() - started
             log.update(
                 grad_norm=norm.item(),

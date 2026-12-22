@@ -94,3 +94,20 @@ weights and tokenizer only. Allow about 3.46 GB per snapshot. Use
 `--save-every 0` for final export only. W&B logs weighted objective, unweighted
 turn MSE, length, cap rate, closure rate, nonempty answer rate, gradient norm,
 LR, throughput and rollout times. Use `--no-wandb` to disable.
+
+## Diagnosing CUDA allocator failures
+
+For a two-GPU check with the same eight sequences per worker as batch 32 on
+eight GPUs, run
+
+```bash
+OPRD_GPUS=0,1 bash train_oprd.sh --smoke --rollout-backend vllm-resident --global-batch 8
+bash train_oprd.sh --smoke --rollout-backend vllm-resident
+```
+
+Resident mode disables vLLM sleep and wake. Only the second GPU of each
+pipeline pair runs a worker, with weights and cache allocated throughout
+training. Both GPUs still train on all trajectories from their pair. CUDA
+IPC refresh and smoke verification run every step. Check memory again with
+`--smoke-tokens 4096` before training. Each launch prints the directory under
+`runs/oprd-logs` containing per-rank stdout and stderr, including worker errors.
