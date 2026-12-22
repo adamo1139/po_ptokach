@@ -111,7 +111,8 @@ class Arena(unittest.TestCase):
             )
             entry = lb.read(out / "entry.json")
             self.assertEqual(
-                entry["metrics"], dict(ifeval_strict=80.22, ifeval_loose=82.07)
+                entry["metrics"],
+                dict(ifeval=80.22, ifeval_strict=80.22, ifeval_loose=82.07),
             )
             self.assertEqual(entry["sample_output"], "answer 0")
             self.assertEqual(entry["status"], "self-reported")
@@ -122,14 +123,76 @@ class Arena(unittest.TestCase):
 
     def test_separate_arc(self):
         reports = {
-            "arc": dict(benchmark="arc-challenge", score=87.79),
+            "arc": dict(benchmark="arc-challenge", score=87.80),
             "log": dict(benchmark="arc-challenge", score=49.83, observation={}),
         }
-        self.assertEqual(lb.metrics(reports), {"arc_challenge": 49.83})
+        self.assertEqual(
+            lb.metrics(reports),
+            {"arc_challenge": 49.83, "arc_challenge_generative": 87.80},
+        )
 
-    def test_instruction_scores_in_entry(self):
+    def test_arena_coverage(self):
         reports = {
-            "multi-if-run": dict(benchmark="Multi-IF", score=60.27),
-            "ifstruct-run": dict(benchmark="IFStruct", score=33.85, api_errors=6),
+            name: dict(benchmark=name, observation={}, score=50) for name in lb.LL
         }
-        self.assertEqual(lb.metrics(reports), {"multi_if": 60.27, "ifstruct": 33.85})
+        reports.update(
+            {
+                lb.FINAL: dict(
+                    benchmark="IFEval",
+                    score=80.22,
+                    statistics=dict(prompt_loose=0.8207),
+                ),
+                "gpqa-thinking-20261221-143625": dict(benchmark=lb.GPQA, score=26.26),
+                "multi-if-run": dict(
+                    benchmark="Multi-IF",
+                    score=60.27,
+                    report=dict(
+                        other_metrics=dict(
+                            turn_1_overall=71.25,
+                            turn_2_overall=60.79,
+                            turn_3_overall=48.77,
+                        )
+                    ),
+                ),
+                "ifstruct-run": dict(benchmark="IFStruct", score=33.85, api_errors=6),
+                "blimp": dict(benchmark="blimp", score=81.05),
+                "pica": dict(
+                    benchmark="IFBench",
+                    score=33,
+                    settings=dict(
+                        max_tokens_per_turn=40000,
+                        parser="qwen3",
+                        temperature=0.7,
+                        top_p=0.95,
+                        top_k=40,
+                        repetition_penalty=1.05,
+                    ),
+                    report=dict(other_metrics=dict(prompt_level_loose_acc=36.33)),
+                ),
+                "other": dict(
+                    benchmark="IFBench",
+                    score=45,
+                    settings=dict(max_tokens_per_turn=32768),
+                ),
+            }
+        )
+        values = lb.metrics(reports)
+        self.assertEqual(values["ifbench"], 33)
+        self.assertEqual(values["ifbench_fabryka"], 45)
+        self.assertEqual(values["multi_if_turn_3"], 48.77)
+        self.assertEqual(values["multi_if"], 60.27)
+        self.assertEqual(values["ifstruct"], 33.85)
+        self.assertEqual(values["social_iqa"], 50)
+        self.assertNotIn("wikitext", values)
+        self.assertNotIn("agent_panel", values)
+        index = ROOT / "post-training-arena/index.html"
+        if index.exists():
+            import re
+
+            for suite, count in [("INSTRUCT", 5), ("CODESOTA", 10)]:
+                keys = re.search(
+                    rf"const {suite}_KEYS = (\[.*?\]);", index.read_text()
+                )[1]
+                self.assertEqual(
+                    len(values.keys() & set(json.loads(keys.replace("'", '"')))), count
+                )

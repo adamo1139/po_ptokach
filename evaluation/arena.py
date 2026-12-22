@@ -449,27 +449,89 @@ def identify(model, repo):
 
 
 def metrics(reports):
+    """The Arena indexes strict prompt accuracy as ifeval and ifbench."""
     values = {}
+
+    def add(field, value):
+        score = round(value, 2)
+        check(
+            field not in values or score == values[field],
+            f"Conflicting runs for {field}",
+        )
+        values[field] = score
+
     for key, r in reports.items():
         name = r["benchmark"]
+        field = name.lower().replace("-", "_")
         if key == FINAL:
-            values.update(
-                ifeval_strict=round(r["score"], 2),
-                ifeval_loose=round(100 * r["statistics"]["prompt_loose"], 2),
-            )
+            add("ifeval", r["score"])
+            add("ifeval_strict", r["score"])
+            add("ifeval_loose", 100 * r["statistics"]["prompt_loose"])
         elif key == "gpqa-thinking-20261221-143625":
-            values["gpqa_diamond"] = round(r["score"], 2)
-        elif name in ("Multi-IF", "IFStruct") or (
-            name in ("multiblimp-pl", "arc-challenge") and "observation" in r
+            add("gpqa_diamond", r["score"])
+        elif name == "IFBench":
+            # Select by protocol, never by score or iteration order.
+            settings = r["settings"]
+            if settings["max_tokens_per_turn"] == 40000:
+                expected = dict(
+                    temperature=0.7,
+                    top_p=0.95,
+                    top_k=40,
+                    repetition_penalty=1.05,
+                    parser="qwen3",
+                )
+                check(
+                    expected.items() <= settings.items(), "Unexpected IFBench protocol"
+                )
+                add("ifbench", r["score"])
+                add(
+                    "ifbench_loose",
+                    r["report"]["other_metrics"]["prompt_level_loose_acc"],
+                )
+            else:
+                check(
+                    settings["max_tokens_per_turn"] == 32768, "Unknown IFBench budget"
+                )
+                add("ifbench_fabryka", r["score"])
+        elif name in ("Multi-IF", "IFStruct", "blimp") or (
+            name in LL and "observation" in r
         ):
-            field = name.lower().replace("-", "_")
-            score = round(r["score"], 2)
-            check(
-                field not in values or score == values[field],
-                f"Conflicting runs for {field}",
-            )
-            values[field] = score
+            add(field, r["score"])
+            if name == "Multi-IF":
+                for t in (1, 2, 3):
+                    add(
+                        f"multi_if_turn_{t}",
+                        r["report"]["other_metrics"][f"turn_{t}_overall"],
+                    )
+        elif name in ("arc-easy", "arc-challenge"):
+            add(field + "_generative", r["score"])
     return values
+
+
+def details(values, baseline, reports):
+    lines = []
+    for field, label in [
+        ("ifeval_loose", "IFEval loose"),
+        ("ifbench_loose", "IFBench loose"),
+        ("ifbench_fabryka", "IFBench strict, Fabryka preset (32,768 tokens)"),
+        ("arc_easy_generative", "ARC-Easy, generated answer"),
+        ("arc_challenge_generative", "ARC-Challenge, generated answer"),
+        *[(f"multi_if_turn_{t}", f"Multi-IF turn {t}") for t in (1, 2, 3)],
+    ]:
+        if field in values:
+            lines.append(f"{label} {values[field]:.2f}%")
+    for run in baseline.values():
+        field = {"IFEval": "ifeval", GPQA: "gpqa_diamond"}[run["benchmark"]]
+        if field in values:
+            lines.append(
+                f"{run['benchmark']} before and after FTPO {run['score']:.2f}% → {values[field]:.2f}%"
+            )
+    for run in reports.values():
+        if run["benchmark"] == GPQA:
+            lines.append(
+                f"GPQA reasoning budget {run['settings']['thinking_token_budget']:,} tokens."
+            )
+    return lines
 
 
 def dump(path, obj):
@@ -510,6 +572,7 @@ def export(root, model, out, identity, author):
         "enable_thinking",
         "add_special_tokens",
     )
+    sampler["max_tokens"] = settings["limit"]
     sampler["eos_token_id"] = read(model / "config.json")["eos_token_id"]
     check(sampler["eos_token_id"] == 124900, "Unexpected EOS")
     answers = rows(root / FINAL / "answers.jsonl")
@@ -543,7 +606,31 @@ print(output.partition('</think>')[2].strip())
             caveats.append(
                 "Multi-IF stragglers disconnected on turns 2 and 3. Failed turns and affected later turns counted as failures."
             )
+    values = metrics(reports)
+    if "blimp" in values:
+        caveats.append(
+            "English BLiMP used independent FP32 scoring. Only the aggregate was saved."
+        )
+    if "ifbench" in values:
+        caveats.append("IFBench uses the Pica sampler and a 40,000-token budget.")
     entry = dict(
+        family="Loopy Pica 1.7B",
+        stage_order=3,
+        is_base_only=False,
+        color="#0f766e",
+        know_how=dict(
+            sections=[
+                dict(
+                    title="Additional scores and SFT v2 comparisons",
+                    body="\n".join(details(values, baseline, reports)),
+                ),
+                dict(
+                    title="Evaluation protocols",
+                    body="ARC columns use log-likelihood scoring. IFEval and IFBench use strict prompt accuracy.\n"
+                    + "\n".join(caveats),
+                ),
+            ]
+        ),
         id=re.sub("[^a-z0-9]+", "-", name.lower()).strip("-"),
         name=name,
         hf_repo=repo,
@@ -555,9 +642,9 @@ print(output.partition('</think>')[2].strip())
         status="self-reported",
         is_reference=False,
         date=max(r["date"] for r in reports.values()),
-        metrics=metrics(reports),
+        metrics=values,
         sampler=sampler,
-        recipe_summary=f"LFM3-1.7B-Base, 2.5B SFT tokens, then three epochs of offline FTPO preference optimization on {training['train']} English records. Merged rank-{training['rank']} LoRA. Benchmark overlap unverified."
+        recipe_summary=f"LFM3-1.7B-Base, 2.5B SFT tokens from Step-3.5-Flash-SFT, then three epochs of offline FTPO preference optimization on {training['train']} English records. Merged rank-{training['rank']} LoRA. Benchmark overlap unverified."
         + "".join(" " + note for note in caveats),
         inference_code=inference,
         sample_output=example["response"],

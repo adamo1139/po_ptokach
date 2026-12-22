@@ -204,3 +204,11 @@ comparisons are included when found. A complete matched baseline and
 SHA256 exclusion against every benchmark test split are undocumented.
 Ask the maintainers about eligibility before requesting inclusion. Keep
 the draft self-reported unless they accept stronger evidence.
+
+Arena UI compatibility was checked against SlayerLab/post-training-arena
+commit 9081a30d3960893b806f65bf55b3a30cfee7b759. The table uses `ifeval`
+and `ifbench` for strict prompt scores. The main IFBench result uses the
+40k Pica sampler regardless of which run scored higher. The detail panel
+includes the 32k reference run, loose scores, generated ARC answers' accuracy,
+Multi-IF turns and available SFT v2 comparisons. The Space computes coverage
+and averages from its supported columns. No score is supplied for missing tasks.
