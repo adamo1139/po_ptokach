@@ -115,6 +115,7 @@ class Arena(unittest.TestCase):
             )
             self.assertEqual(entry["sample_output"], "answer 0")
             self.assertEqual(entry["status"], "self-reported")
+            self.assertEqual(entry["base_model"], "LiquidAI/LFM3-1.7B-Base")
             compile(entry["inference_code"], "inference", "exec")
             for f in out.glob("*.json"):
                 self.assertNotIn("private prompt", f.read_text())

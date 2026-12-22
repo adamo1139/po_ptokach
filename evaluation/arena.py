@@ -539,7 +539,7 @@ print(output.partition('</think>')[2].strip())
         org=repo.split("/")[0],
         stage="RL",
         params_b=identity["params_b"],
-        base_model=PARENT,
+        base_model="LiquidAI/LFM3-1.7B-Base",
         status="self-reported",
         is_reference=False,
         date=max(r["date"] for r in reports.values()),
