@@ -7,6 +7,7 @@ under the project root. Both the frozen teacher and the FTPO student use BF16.
 
 ```bash
 bash train_oprd.sh --smoke
+bash train_oprd.sh --smoke --smoke-tokens 4096
 bash train_oprd.sh
 ```
 
@@ -17,8 +18,31 @@ prints Python stacks after 120 seconds without a phase change. Set
 
 The smoke check reads the first four global batches of conversations per
 language (128 each by default), checks those complete chains and performs two updates capped at
-32 generated tokens per turn, compares model hashes across all ranks and
+32 generated tokens per turn by default, compares model hashes across all ranks and
 prints peak allocated memory. It saves nothing. The full run verifies checksums and checks all conversations. Long rollouts can use more VRAM.
+
+## Rollout backend
+
+The default is one persistent vLLM engine per GPU. The launcher uses the
+evaluation environment in `.serve`, installing vLLM 0.34.0 if absent. No HTTP
+server is needed. Use `--rollout-backend hf` for the Transformers baseline.
+Use the same smoke token cap for both backends. At batch 32 only four
+sequences run on each GPU. Compare end-to-end tokens per second on long
+generations because short runs emphasize weight transfer and startup.
+
+Before every rollout the trainer shares its current BF16 parameters with its
+worker through CUDA IPC. The worker wakes weights, loads them using the vLLM
+IPC weight transfer engine, wakes the KV cache and generates directly from
+prompt IDs. Prefix caching is disabled. The trainer receives raw token IDs
+after level-2 sleep releases worker weights and KV cache. Smoke mode compares
+selected embedding rows on every refresh. IPC requires compatible PyTorch
+builds and a shared local GPU. Expandable allocator segments are disabled
+on this path. A worker error stops the run.
+
+`--vllm-kv-mib` defaults to 2048 per GPU. The worker has its own CUDA context
+and allocator, excluded from the trainer's peak allocation figure. Check
+device-wide usage too. Logged `weight_sync_mean_s` includes waking the engine,
+`vllm_generate_mean_s` measures generation and `sleep_mean_s` measures release.
 
 ## Parallelism
 

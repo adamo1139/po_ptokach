@@ -7,7 +7,17 @@ export HF_HOME=/media/nvme_2tb/maked/hf_home
 export XDG_CACHE_HOME="$root/.cache" TMPDIR="$root/tmp" UV_CACHE_DIR="$root/.cache/uv"
 export WANDB_DIR="$root/wandb" WANDB_CACHE_DIR="$root/.cache/wandb"
 export OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
-export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
+# CUDA IPC must export the trainer's allocations to another Python process.
+if [[ " $* " == *" --rollout-backend hf "* || " $* " == *" --rollout-backend=hf "* ]]; then
+    export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
+else
+    export PYTORCH_ALLOC_CONF=expandable_segments:False
+    unset PYTORCH_CUDA_ALLOC_CONF
+    if [[ " $* " != *" --vllm-python"* && ! -x .serve/bin/vllm ]]; then
+        [[ -x .serve/bin/python ]] || uv venv --python 3.12 .serve
+        uv pip install --python .serve/bin/python --only-binary=:all: 'vllm==0.34.0'
+    fi
+fi
 export CUDA_VISIBLE_DEVICES="${OPRD_GPUS:-${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}}"
 IFS=, read -ra gpus <<< "$CUDA_VISIBLE_DEVICES"
 mkdir -p "$TMPDIR" "$WANDB_DIR"
