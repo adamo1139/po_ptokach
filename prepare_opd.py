@@ -21,7 +21,6 @@ from prepare_ftpo import checksum, index_previous, previous
 POLISH = "cpral/Polski_Polish_SFT_poziomka-fun-rp-v12"
 STUDENT = "RockTheBoat/loopy-pica-1.7B-SFT-FTPO-21-12-2026"
 REVISION = "d2e83abdf662c2df0b3a21e3de9ffadcd51f7ba3"
-TEACHER = "LiquidAI/LFM2.5-24B-A2B"
 SFT = [Path("data/2b-tools"), Path("data/500m-fresh-32k")]
 FTPO = [Path("data/ftpo-50k"), Path("data/ftpo-en-77k")]
 
@@ -257,8 +256,6 @@ def main():
     info = dict(
         student=STUDENT,
         student_revision=REVISION,
-        teacher=TEACHER,
-        teacher_precision="int8",
         enable_thinking=True,
         seed=args.seed,
         per_source=args.per_source,
@@ -268,6 +265,9 @@ def main():
         pl=POLISH,
         pl_revision=old.get("pl_revision") or HfApi().dataset_info(POLISH).sha,
     )
+    # Older collections recorded a planned teacher. No teacher was used to collect prompts.
+    old.pop("teacher", None)
+    old.pop("teacher_precision", None)
     if old and old != info:
         raise ValueError("Incompatible collection settings, use a new --out")
     config.write_text(json.dumps(info, indent=2))
