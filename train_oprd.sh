@@ -17,4 +17,7 @@ if [[ ! -s "$pin" ]]; then
     revision=$(python -c 'from huggingface_hub import HfApi; print(HfApi().model_info("LiquidAI/LFM3-1.7B").sha)')
     printf '%s\n' "$revision" > "$pin"
 fi
+echo "Preparing student and teacher in the shared cache"
+python -u -c 'from train_oprd import prefetch; import sys; prefetch(sys.argv[1])' "$(cat "$pin")"
+export HF_HUB_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1
 exec torchrun --standalone --nproc-per-node="${#gpus[@]}" train_oprd.py --teacher-revision "$(cat "$pin")" "$@"

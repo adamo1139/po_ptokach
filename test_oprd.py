@@ -1,4 +1,8 @@
 import unittest
+import json
+import hashlib
+from tempfile import TemporaryDirectory
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from queue import Queue
@@ -10,6 +14,10 @@ from oprd_pipeline import Stage, ResponseMSE, pipeline, clip_pair, refresh
 import torch
 from transformers import Lfm3ForCausalLM, Lfm3Config, GenerationConfig
 from train_oprd import (
+    STUDENT,
+    REVISION,
+    index_data,
+    prefetch,
     batches,
     eligible,
     objective_weight,
@@ -20,6 +28,49 @@ from train_oprd import (
 
 
 class OPRDTests(unittest.TestCase):
+    def test_smoke_limits_complete_chains_only(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meta = dict(
+                student=STUDENT,
+                student_revision=REVISION,
+                enable_thinking=True,
+                per_source=3,
+            )
+            for lang in ("en", "pl"):
+                row = dict(
+                    language=lang,
+                    messages=[{"role": "user"}, {"role": "assistant"}] * 2,
+                    assistant_indices=[1, 3],
+                )
+                data = ((json.dumps(row) + "\n") * 3).encode()
+                (root / f"{lang}.jsonl").write_bytes(data)
+                meta[lang + "_stats"] = {"sha256": hashlib.sha256(data).hexdigest()}
+            (root / "manifest.json").write_text(json.dumps(meta))
+            self.assertEqual(len(index_data(root)[0]), 12)
+            with (root / "en.jsonl").open("ab") as f:
+                f.write(b"bad")
+            self.assertEqual(len(index_data(root, False, limit=1)[0]), 4)
+            with self.assertRaisesRegex(ValueError, "Bad checksum"):
+                index_data(root)
+
+    def test_cached_launch(self):
+        with TemporaryDirectory() as tmp:
+            for name in (
+                "config.json",
+                "model.safetensors",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "chat_template.jinja",
+            ):
+                (Path(tmp) / name).touch()
+            with patch("huggingface_hub.snapshot_download", return_value=tmp) as fetch:
+                prefetch("teacher-revision")
+                self.assertEqual(fetch.call_count, 2)
+                self.assertTrue(
+                    all(c.kwargs["local_files_only"] for c in fetch.call_args_list)
+                )
+
     def test_all_positions_and_gradients(self):
         for size in (1, 513, 2337):
             x = torch.zeros(size, 4, requires_grad=True)

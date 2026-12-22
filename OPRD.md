@@ -10,9 +10,15 @@ bash train_oprd.sh --smoke
 bash train_oprd.sh
 ```
 
-The smoke check scans the prompts, performs two full updates capped at
+The launcher checks the pinned snapshots once before torchrun. All ranks
+load from the local cache. Smoke mode logs each rank's current phase and
+prints Python stacks after 120 seconds without a phase change. Set
+`OPRD_TRACE=1` for the same diagnostics during training.
+
+The smoke check reads the first four global batches of conversations per
+language (128 each by default), checks those complete chains and performs two updates capped at
 32 generated tokens per turn, compares model hashes across all ranks and
-prints peak allocated memory. It saves nothing. Long rollouts can use more VRAM.
+prints peak allocated memory. It saves nothing. The full run verifies checksums and checks all conversations. Long rollouts can use more VRAM.
 
 ## Parallelism
 

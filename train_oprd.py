@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from datetime import timedelta
+import faulthandler
 import hashlib
 import json
 import math
@@ -26,7 +27,57 @@ REVISION = "d2e83abdf662c2df0b3a21e3de9ffadcd51f7ba3"
 SAMPLING = json.loads((Path(__file__).parent / "evaluation/sampling.json").read_text())
 
 
-def index_data(root, verify=True):
+def progress(message):
+    rank = int(os.environ.get("LOCAL_RANK", 0))
+    if rank == 0 or os.environ.get("OPRD_TRACE") == "1":
+        print(f"[{time.strftime('%H:%M:%S')} rank {rank}] {message}", flush=True)
+    if os.environ.get("OPRD_TRACE") == "1":
+        faulthandler.dump_traceback_later(120, repeat=True)
+
+
+def prefetch(teacher_revision):
+    """Populate the shared Hub cache once before creating NCCL groups."""
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    for repo, revision in ((STUDENT, REVISION), (TEACHER, teacher_revision)):
+        progress(f"Checking {repo} @ {revision}")
+        options = dict(
+            repo_id=repo,
+            revision=revision,
+            allow_patterns=[
+                "*.json",
+                "*.jinja",
+                "model*.safetensors",
+                "*.model",
+                "*.txt",
+            ],
+        )
+
+        try:
+            path = Path(snapshot_download(**options, local_files_only=True))
+            if all(
+                (path / f).is_file()
+                for f in (
+                    "config.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "model.safetensors",
+                )
+            ) and (
+                (path / "chat_template.jinja").is_file()
+                or json.loads((path / "tokenizer_config.json").read_text()).get(
+                    "chat_template"
+                )
+            ):
+                continue
+        except LocalEntryNotFoundError:
+            pass
+        progress(f"Downloading missing files for {repo}")
+        snapshot_download(**options)
+
+
+def index_data(root, verify=True, limit=None):
     meta = json.loads((root / "manifest.json").read_text())
     if (meta["student"], meta["student_revision"], meta["enable_thinking"]) != (
         STUDENT,
@@ -46,7 +97,7 @@ def index_data(root, verify=True):
                 raise ValueError(f"Bad checksum {path}")
             f.seek(0)
             n = 0
-            while True:
+            while limit is None or n < limit:
                 offset = f.tell()
                 line = f.readline()
                 if not line:
@@ -63,7 +114,9 @@ def index_data(root, verify=True):
                     raise ValueError(f"Invalid record {path} at {offset}")
                 rows.extend((lang, offset, i, len(turns)) for i in turns)
                 n += 1
-        if n != meta["per_source"]:
+        if n != (
+            meta["per_source"] if limit is None else min(limit, meta["per_source"])
+        ):
             raise ValueError("Incomplete conversation collection")
     return rows, meta
 
@@ -114,6 +167,7 @@ def preflight(rows, files, tok, limit, device, rank, world):
     lengths = [0] * len(rows)
     for i in range(rank, len(rows), world):
         lengths[i] = len(prompt(files, rows[i], tok))
+    progress(f"Sharing prompt lengths for {len(rows)} turns")
     sizes = torch.tensor(lengths, device=device)
     dist.all_reduce(sizes, op=dist.ReduceOp.MAX)
     lengths = sizes.tolist()
@@ -187,20 +241,26 @@ def batches(rows, batch, world, rank, seed, lengths=None):
         yield slots[rank], len(group)
 
 
-def load_models(args, device):
+def load_models(args, device, tok):
     common = dict(
         dtype=torch.bfloat16,
         device_map={"": device},
         attn_implementation="flash_attention_2",
+        local_files_only=True,
     )
-    tok = AutoTokenizer.from_pretrained(STUDENT, revision=REVISION)
-    teacher_tok = AutoTokenizer.from_pretrained(TEACHER, revision=args.teacher_revision)
+    progress("Checking teacher tokenizer")
+    teacher_tok = AutoTokenizer.from_pretrained(
+        TEACHER, revision=args.teacher_revision, local_files_only=True
+    )
     if tok.get_vocab() != teacher_tok.get_vocab():
         raise ValueError("Teacher and student token IDs differ")
+    progress(f"Loading student {STUDENT}")
     student = AutoModelForCausalLM.from_pretrained(STUDENT, revision=REVISION, **common)
+    progress(f"Student ready, loading teacher {TEACHER}")
     teacher = AutoModelForCausalLM.from_pretrained(
         TEACHER, revision=args.teacher_revision, **common
     )
+    progress("Teacher ready")
     teacher.eval().requires_grad_(False)
     for field in (
         "model_type",
@@ -214,7 +274,7 @@ def load_models(args, device):
     student.activation_checkpointing_enable(
         activation_checkpointing_kwargs={"use_reentrant": False}
     )
-    return tok, student, teacher
+    return student, teacher
 
 
 @torch.no_grad()
@@ -256,9 +316,13 @@ def main():
     if int(os.environ["LOCAL_WORLD_SIZE"]) != int(os.environ["WORLD_SIZE"]):
         parser.error("Use a single node for local pipeline pairs")
     device = torch.device("cuda", rank)
+    if args.smoke:
+        os.environ["OPRD_TRACE"] = "1"
+    progress("Initializing CUDA and NCCL")
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=60))
     world = dist.get_world_size()
+    progress("Creating DDP and pipeline groups")
     data_group, pair = groups(rank, world)
     dp = world // 2
     stage = rank % 2
@@ -271,25 +335,41 @@ def main():
         parser.error("Invalid batch, token budget or learning rate")
     if args.out.exists() and not args.smoke:
         raise FileExistsError(args.out)
-    rows, meta = index_data(args.data, rank == 0)
+    limit = 4 * args.global_batch if args.smoke else None
+    progress(
+        f"Indexing {limit} conversations per language"
+        if args.smoke
+        else "Indexing and verifying full dataset"
+    )
+    rows, meta = index_data(args.data, verify=rank == 0 and not args.smoke, limit=limit)
+    indexed = Counter(lang for lang, _ in {row[:2] for row in rows})
     torch.manual_seed(args.seed)
-    tok, student, teacher = load_models(args, device)
-    if args.context > min(m.config.max_position_embeddings for m in (teacher, student)):
-        raise ValueError("Context exceeds model capacity")
+    progress("Loading student tokenizer")
+    tok = AutoTokenizer.from_pretrained(
+        STUDENT, revision=REVISION, local_files_only=True
+    )
     files = {lang: (args.data / f"{lang}.jsonl").open("rb") for lang in ("en", "pl")}
-    if rank == 0:
-        print("Checking prompt lengths and complete conversations...", flush=True)
+    progress("Checking prompt lengths and complete conversations")
     rows, counts, lengths = preflight(
         rows, files, tok, args.context - args.max_new_tokens, device, rank, world
     )
     if args.smoke:
+        if len(rows) < 2 * args.global_batch:
+            raise ValueError(
+                f"Smoke subset has only {len(rows)} usable turns. Reduce --global-batch or increase --context"
+            )
         rows = random.Random(args.seed).sample(rows, 2 * args.global_batch)
         args.max_new_tokens = min(32, args.max_new_tokens)
+    student, teacher = load_models(args, device, tok)
+    if args.context > min(m.config.max_position_embeddings for m in (teacher, student)):
+        raise ValueError("Context exceeds model capacity")
+    progress("Building pipeline stages")
     student.requires_grad_(False)
     stages = [Stage(student, i) for i in range(2)]
     plain = stages[stage].requires_grad_(True)
     target = Stage(teacher, stage).eval()
     del teacher
+    progress(f"Synchronizing DDP stage {stage}")
     policy = DDP(
         plain,
         device_ids=[rank],
@@ -299,6 +379,7 @@ def main():
     )
     torch.manual_seed(args.seed + rank)
     params = list(plain.parameters())
+    progress("Initializing CMuon and AdamW")
     opt = Local(plain, batch_size=args.muon_batch, fused_adam=True, muon_weight_decay=0)
     if args.smoke:
         before = opt.master[-1].clone()
@@ -332,7 +413,7 @@ def main():
             for module in stages
         ],
         eligible_conversations=counts,
-        over_context={k: meta["per_source"] - v for k, v in counts.items()},
+        over_context={k: indexed[k] - v for k, v in counts.items()},
     )
     report = json.loads(json.dumps(report, default=str))
     run = None
@@ -354,8 +435,12 @@ def main():
             raise ValueError(
                 f"Prompt exceeds context with generation reserve. Increase --context. Rows {local}"
             )
+        if args.smoke or os.environ.get("OPRD_TRACE") == "1":
+            progress("Generating student rollouts")
         responses = rollout(student, prompts, gen, device)
         rollout_seconds = time.perf_counter() - started
+        if args.smoke or os.environ.get("OPRD_TRACE") == "1":
+            progress("Exchanging rollouts")
         samples = share_samples(
             [
                 (
@@ -380,6 +465,8 @@ def main():
         metrics = torch.zeros(6 + world, device=device)
         metrics[6 + rank] = rollout_seconds
         # Both stages contribute their share of each loss. Count tokens only once.
+        if args.smoke or os.environ.get("OPRD_TRACE") == "1":
+            progress("Pipeline forward/backward and DDP")
         metrics[0], metrics[5] = pipeline(policy, target, samples, dp / n, pair, rank)
         for response, ended in responses:
             metrics[1] += len(response)
@@ -393,9 +480,13 @@ def main():
                     ).strip()
                 )
             )
+        if args.smoke or os.environ.get("OPRD_TRACE") == "1":
+            progress("Clipping and optimizer step")
         norm = clip_pair(params, pair)
         lr = args.lr * min(1.0, step / min(40, steps))
         opt.step(lr)
+        if args.smoke or os.environ.get("OPRD_TRACE") == "1":
+            progress("Refreshing student replicas")
         refresh(stages, pair, rank)
         dist.reduce(metrics, dst=0)
         if rank == 0:
@@ -423,6 +514,8 @@ def main():
     if args.smoke:
         if torch.equal(before, opt.master[-1]):
             raise RuntimeError(f"No update detected on stage {stage}")
+        if args.smoke or os.environ.get("OPRD_TRACE") == "1":
+            progress("Checking full model hashes")
         verify_replicas(student, device, world)
         print(
             f"Rank {rank} peak allocated {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB",
@@ -438,6 +531,7 @@ def main():
             run.finish()
     dist.barrier(device_ids=[rank])
     dist.destroy_process_group()
+    faulthandler.cancel_dump_traceback_later()
 
 
 if __name__ == "__main__":
