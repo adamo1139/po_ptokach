@@ -7,6 +7,7 @@ from train_oprd import (
     ResponseMSE,
     batches,
     eligible,
+    objective_weight,
     rollout,
     states,
     trim,
@@ -46,6 +47,53 @@ class OPRDTests(unittest.TestCase):
             for i in local
         ]
         self.assertEqual(sorted(got), order)
+
+    def test_weighted_ddp_matches_conversation_objective(self):
+        # Deliberately unequal numbers of turns and conversations per language.
+        rows = [
+            ("en", 0, 1, 1),
+            ("en", 1, 1, 2),
+            ("en", 1, 3, 2),
+            ("pl", 0, 1, 3),
+            ("pl", 0, 3, 3),
+            ("pl", 0, 5, 3),
+        ]
+        counts = {"en": 2, "pl": 1}
+        lengths = dict(zip(rows, [90, 20, 10, 5, 1, 1], strict=True))
+        x = torch.tensor(0.5, requires_grad=True)
+        losses = {r: (x - i) ** 2 for i, r in enumerate(rows)}
+        a, b, c, d, e, f = losses.values()
+        expected = ((a + (b + c) / 2) / 2 + (d + e + f) / 3) / 2
+        for world in (1, 2, 4):
+            got = []
+            gradients = []
+            for rank in range(world):
+                local, n = next(batches(rows, 6, world, rank, 42, lengths))
+                self.assertTrue(local)
+                got.extend(local)
+                objective = (
+                    sum(losses[r] * objective_weight(r, counts, n) for r in local)
+                    * world
+                    / n
+                )
+                gradients.append(
+                    torch.autograd.grad(objective, x, retain_graph=True)[0]
+                )
+            self.assertCountEqual(got, rows)
+            torch.testing.assert_close(
+                torch.stack(gradients).mean(),
+                torch.autograd.grad(expected, x, retain_graph=True)[0],
+            )
+
+    def test_balancing_keeps_global_batch_and_spreads_long_prompts(self):
+        rows = list(range(32))
+        lengths = dict.fromkeys(rows, 1)
+        for group, _ in batches(rows, 32, 8, 0, 42):
+            for i in group:
+                lengths[i] = 100
+        groups = [next(batches(rows, 32, 8, r, 42, lengths))[0] for r in range(8)]
+        self.assertCountEqual(sum(groups, []), rows)
+        self.assertEqual(max(sum(lengths[i] for i in g) for g in groups), 103)
 
     def test_tiny_lfm3_on_policy_update(self):
         torch.manual_seed(7)
@@ -91,6 +139,15 @@ class OPRDTests(unittest.TestCase):
             self.assertTrue(
                 all(p.grad is not None for p in student.parameters() if p.requires_grad)
             )
+            # Compare the checkpointed path with an ordinary full-precision
+            # stack of per-layer squared errors on the identical trajectory.
+            params = [p for p in student.parameters() if p.requires_grad]
+            student.eval()
+            outputs = states(student, ids, 2)
+            dense = (torch.stack(outputs) - torch.stack(targets)).square().mean()
+            torch.testing.assert_close(loss, dense)
+            for p, ref in zip(params, torch.autograd.grad(dense, params), strict=True):
+                torch.testing.assert_close(p.grad, ref, rtol=1e-4, atol=1e-5)
             opt.step()
             self.assertTrue(
                 any(m.b.weight.count_nonzero() for _, _, m in policy.adapters)

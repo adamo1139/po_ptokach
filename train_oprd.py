@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import random
+import time
 from tempfile import TemporaryDirectory
 
 import torch
@@ -173,7 +174,9 @@ def preflight(rows, files, tok, limit, device, rank, world):
         lengths[i] = len(prompt(files, rows[i], tok))
     sizes = torch.tensor(lengths, device=device)
     dist.all_reduce(sizes, op=dist.ReduceOp.MAX)
-    return eligible(rows, sizes.tolist(), limit)
+    lengths = sizes.tolist()
+    keep, counts = eligible(rows, lengths, limit)
+    return keep, counts, dict(zip(rows, lengths, strict=True))
 
 
 def trim(tokens, eos):
@@ -204,7 +207,13 @@ def rollout(student, prompts, config, device):
     ]
 
 
-def batches(rows, batch, world, rank, seed):
+def objective_weight(row, counts, turns):
+    # A uniform draw from turns, reweighted to equal mass per language,
+    # then per conversation within that language, then per turn within it.
+    return turns / (2 * counts[row[0]] * row[3])
+
+
+def batches(rows, batch, world, rank, seed, lengths=None):
     # Rebalance the tail without duplicating conversations across ranks.
     order = rows.copy()
     random.Random(seed).shuffle(order)
@@ -213,7 +222,23 @@ def batches(rows, batch, world, rank, seed):
         raise ValueError("Need at least one rollout per rank per update")
     for step in range(n):
         group = order[step * len(order) // n : (step + 1) * len(order) // n]
-        yield group[rank::world], len(group)
+        if lengths is None:
+            yield group[rank::world], len(group)
+            continue
+        # Keep the shuffled global batch. Deal the longest prompts first to
+        # the least loaded rank with room. Rotate ties for uneven tail batches.
+        group.sort(key=lengths.__getitem__, reverse=True)
+        slots = [[] for _ in range(world)]
+        loads = [0] * world
+        capacity = math.ceil(len(group) / world)
+        for row in group:
+            dest = min(
+                range(world),
+                key=lambda r: (len(slots[r]) >= capacity, loads[r], (r - step) % world),
+            )
+            slots[dest].append(row)
+            loads[dest] += lengths[row]
+        yield slots[rank], len(group)
 
 
 def load_models(args, device):
@@ -256,6 +281,7 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("runs/oprd-lfm3"))
     parser.add_argument("--teacher-revision", required=True)
     parser.add_argument("--teacher-precision", choices=("int8", "bf16"), default="int8")
+    parser.add_argument("--grad-comm", choices=("fp32", "bf16"), default="fp32")
     parser.add_argument("--global-batch", type=int, default=32)
     parser.add_argument("--max-new-tokens", type=int, default=4096)
     parser.add_argument("--context", type=int, default=16384)
@@ -286,7 +312,7 @@ def main():
     files = {lang: (args.data / f"{lang}.jsonl").open("rb") for lang in ("en", "pl")}
     if rank == 0:
         print("Checking prompt lengths and complete conversations...", flush=True)
-    rows, counts = preflight(
+    rows, counts, lengths = preflight(
         rows, files, tok, args.context - args.max_new_tokens, device, rank, world
     )
     if args.smoke:
@@ -296,6 +322,12 @@ def main():
     policy = DDP(
         plain, device_ids=[rank], broadcast_buffers=False, gradient_as_bucket_view=True
     )
+    if world > 1 and args.grad_comm == "bf16":
+        from torch.distributed.algorithms.ddp_comm_hooks.default_hooks import (
+            bf16_compress_hook,
+        )
+
+        policy.register_comm_hook(dist.group.WORLD, bf16_compress_hook)
     torch.manual_seed(args.seed + rank)
     params = [p for p in student.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0)
@@ -320,6 +352,9 @@ def main():
         turns=len(rows),
         world=world,
         rank_lora=128,
+        grad_payload_mib=sum(p.numel() for p in params)
+        * (2 if args.grad_comm == "bf16" else 4)
+        / 2**20,
         eligible_conversations=counts,
         over_context={k: meta["per_source"] - v for k, v in counts.items()},
     )
@@ -335,18 +370,23 @@ def main():
 
                 run = wandb.init(project="loopy pica", job_type="oprd", config=report)
     for step, (local, n) in enumerate(
-        batches(rows, args.global_batch, world, rank, args.seed), 1
+        batches(rows, args.global_batch, world, rank, args.seed, lengths), 1
     ):
+        started = time.perf_counter()
         prompts = [prompt(files, row, tok) for row in local]
         if max(map(len, prompts)) + args.max_new_tokens > args.context:
             raise ValueError(
                 f"Prompt exceeds context with generation reserve. Increase --context. Rows {local}"
             )
-        with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-            responses = rollout(student, prompts, gen, device)
-        policy.train()
         opt.zero_grad(set_to_none=True)
-        metrics = torch.zeros(5, device=device)
+        # Reuse BF16 casts of the fixed FP32 adapters during autoregressive decode.
+        # Exit the autocast context before backprop to discard the detached cache.
+        with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=True):
+            responses = rollout(student, prompts, gen, device)
+        rollout_seconds = time.perf_counter() - started
+        policy.train()
+        metrics = torch.zeros(6 + world, device=device)
+        metrics[6 + rank] = rollout_seconds
         for j, (p, (response, ended)) in enumerate(
             zip(prompts, responses, strict=True)
         ):
@@ -358,13 +398,14 @@ def main():
                     loss = policy(ids, len(p), targets)
                 # Equal weight per conversation despite different numbers of turns.
                 weight = (
-                    len(rows) / (2 * counts[local[j][0]] * local[j][3])
+                    objective_weight(local[j], counts, len(rows))
                     if not args.smoke
                     else 1.0
                 )
                 (loss * (world / n) * weight).backward()
             del targets
             metrics[0] += loss.detach()
+            metrics[5] += loss.detach() * weight
             metrics[1] += len(response)
             metrics[2] += int(not ended)
             metrics[3] += int(close in response)
@@ -380,15 +421,24 @@ def main():
         lr = args.lr * min(1.0, step / min(40, steps))
         opt.param_groups[0]["lr"] = lr
         opt.step()
-        dist.all_reduce(metrics)
+        dist.reduce(metrics, dst=0)
         if rank == 0:
             log = dict(
                 zip(
-                    ("mse", "mean_tokens", "capped", "closed", "final"),
-                    (metrics / n).tolist(),
+                    ("mse", "mean_tokens", "capped", "closed", "final", "objective"),
+                    (metrics[:6] / n).tolist(),
                 )
             )
-            log.update(grad_norm=norm.item(), lr=lr)
+            times = metrics[6:].tolist()
+            elapsed = time.perf_counter() - started
+            log.update(
+                grad_norm=norm.item(),
+                lr=lr,
+                step_seconds=elapsed,
+                generated_tok_s=n * log["mean_tokens"] / elapsed,
+                rollout_max_s=max(times),
+                rollout_min_s=min(times),
+            )
             print(f"{step}/{steps}", log, flush=True)
             if run:
                 run.log(log, step=step)
