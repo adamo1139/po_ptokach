@@ -1,7 +1,6 @@
 """LFM3 OPRD-Vanilla. Generate on policy, then match every response position."""
 
 import argparse
-from contextlib import nullcontext
 from collections import Counter
 from datetime import timedelta
 import hashlib
@@ -18,70 +17,13 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 
-from anti.fit import attach, merge, save_adapter
+from muloco import Local
+from oprd_pipeline import Stage, groups, pipeline, clip_pair, refresh, share_samples
 
 TEACHER = "LiquidAI/LFM3-1.7B"
 STUDENT = "RockTheBoat/loopy-pica-1.7B-SFT-FTPO-21-12-2026"
 REVISION = "d2e83abdf662c2df0b3a21e3de9ffadcd51f7ba3"
 SAMPLING = json.loads((Path(__file__).parent / "evaluation/sampling.json").read_text())
-
-
-class ResponseMSE(torch.autograd.Function):
-    """Mean over tokens and width. Keep only BF16 states across layers."""
-
-    @staticmethod
-    def forward(ctx, x, target):
-        if x.shape != target.shape or not x.numel():
-            raise ValueError("Invalid response states")
-        ctx.save_for_backward(x, target)
-        total = x.new_zeros((), dtype=torch.float32)
-        for a, b in zip(x.split(512), target.split(512), strict=True):
-            total += (a.float() - b.float()).square_().sum()
-        return total / x.numel()
-
-    @staticmethod
-    def backward(ctx, grad):
-        x, target = ctx.saved_tensors
-        scale = grad * (2 / x.numel())
-        dx = torch.empty_like(x)
-        for i in range(0, len(x), 512):
-            sl = slice(i, i + 512)
-            dx[sl] = (x[sl].float() - target[sl].float()) * scale
-        return dx, None
-
-
-def states(model, ids, start):
-    """Capture post-residual decoder block outputs before final model norm."""
-    if not 0 < start < ids.shape[1] or ids.shape[0] != 1:
-        raise ValueError("Expected one unpadded trajectory and a nonempty response")
-    layers = model.model.layers
-    outputs = []
-
-    def capture(module, inputs, hidden):
-        outputs.append(hidden[0, start:].clone())
-
-    handles = [layer.register_forward_hook(capture) for layer in layers]
-    try:
-        model.model(input_ids=ids, use_cache=False)
-    finally:
-        for h in handles:
-            h.remove()
-    if len(outputs) != len(layers):
-        raise RuntimeError("Missing decoder outputs")
-    return outputs
-
-
-class Policy(torch.nn.Module):
-    def __init__(self, student):
-        super().__init__()
-        self.student = student
-        self.adapters = attach(student)
-
-    def forward(self, ids, start, targets):
-        outputs = states(self.student, ids, start)
-        return torch.stack(
-            [ResponseMSE.apply(x, y) for x, y in zip(outputs, targets, strict=True)]
-        ).mean()
 
 
 def index_data(root, verify=True):
@@ -210,7 +152,11 @@ def rollout(student, prompts, config, device):
 def objective_weight(row, counts, turns):
     # A uniform draw from turns, reweighted to equal mass per language,
     # then per conversation within that language, then per turn within it.
-    return turns / (2 * counts[row[0]] * row[3])
+    return turns / (2 * conversation_denominator(row, counts))
+
+
+def conversation_denominator(row, counts):
+    return counts[row[0]] * row[3]
 
 
 def batches(rows, batch, world, rank, seed, lengths=None):
@@ -252,10 +198,6 @@ def load_models(args, device):
     if tok.get_vocab() != teacher_tok.get_vocab():
         raise ValueError("Teacher and student token IDs differ")
     student = AutoModelForCausalLM.from_pretrained(STUDENT, revision=REVISION, **common)
-    if args.teacher_precision == "int8":
-        from transformers import BitsAndBytesConfig
-
-        common["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
     teacher = AutoModelForCausalLM.from_pretrained(
         TEACHER, revision=args.teacher_revision, **common
     )
@@ -275,13 +217,32 @@ def load_models(args, device):
     return tok, student, teacher
 
 
+@torch.no_grad()
+def verify_replicas(student, device, world):
+    # Smoke only. Hash all weights one tensor at a time to bound host memory.
+    digest = hashlib.sha256()
+    for p in student.parameters():
+        digest.update(p.detach().cpu().contiguous().view(torch.uint8).numpy())
+    local = torch.tensor(list(digest.digest()), dtype=torch.uint8, device=device)
+    hashes = torch.empty(world * len(local), dtype=local.dtype, device=device)
+    dist.all_gather_into_tensor(hashes, local)
+    if not (hashes.view(world, -1) == local).all():
+        raise RuntimeError("Student weights diverged across ranks")
+
+
+def save_model(student, tok, destination):
+    with TemporaryDirectory(dir=destination.parent) as tmp:
+        student.eval().save_pretrained(tmp)
+        tok.save_pretrained(tmp)
+        Path(tmp).rename(destination)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("data/opd-40k"))
-    parser.add_argument("--out", type=Path, default=Path("runs/oprd-lfm3"))
+    parser.add_argument("--out", type=Path, default=Path("runs/oprd-full-lfm3"))
     parser.add_argument("--teacher-revision", required=True)
-    parser.add_argument("--teacher-precision", choices=("int8", "bf16"), default="int8")
-    parser.add_argument("--grad-comm", choices=("fp32", "bf16"), default="fp32")
+    parser.add_argument("--muon-batch", type=int, default=2)
     parser.add_argument("--global-batch", type=int, default=32)
     parser.add_argument("--max-new-tokens", type=int, default=4096)
     parser.add_argument("--context", type=int, default=16384)
@@ -292,13 +253,19 @@ def main():
     parser.add_argument("--no-wandb", action="store_true")
     args = parser.parse_args()
     rank = int(os.environ["LOCAL_RANK"])
+    if int(os.environ["LOCAL_WORLD_SIZE"]) != int(os.environ["WORLD_SIZE"]):
+        parser.error("Use a single node for local pipeline pairs")
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=60))
     world = dist.get_world_size()
+    data_group, pair = groups(rank, world)
+    dp = world // 2
+    stage = rank % 2
     if (
         args.global_batch < world
         or not 0 < args.max_new_tokens < args.context
+        or args.muon_batch < 1
         or args.lr <= 0
     ):
         parser.error("Invalid batch, token budget or learning rate")
@@ -318,19 +285,23 @@ def main():
     if args.smoke:
         rows = random.Random(args.seed).sample(rows, 2 * args.global_batch)
         args.max_new_tokens = min(32, args.max_new_tokens)
-    plain = Policy(student)
+    student.requires_grad_(False)
+    stages = [Stage(student, i) for i in range(2)]
+    plain = stages[stage].requires_grad_(True)
+    target = Stage(teacher, stage).eval()
+    del teacher
     policy = DDP(
-        plain, device_ids=[rank], broadcast_buffers=False, gradient_as_bucket_view=True
+        plain,
+        device_ids=[rank],
+        process_group=data_group,
+        broadcast_buffers=False,
+        gradient_as_bucket_view=True,
     )
-    if world > 1 and args.grad_comm == "bf16":
-        from torch.distributed.algorithms.ddp_comm_hooks.default_hooks import (
-            bf16_compress_hook,
-        )
-
-        policy.register_comm_hook(dist.group.WORLD, bf16_compress_hook)
     torch.manual_seed(args.seed + rank)
-    params = [p for p in student.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0)
+    params = list(plain.parameters())
+    opt = Local(plain, batch_size=args.muon_batch, fused_adam=True, muon_weight_decay=0)
+    if args.smoke:
+        before = opt.master[-1].clone()
     gen = GenerationConfig(
         do_sample=True,
         use_cache=True,
@@ -351,10 +322,15 @@ def main():
         steps=steps,
         turns=len(rows),
         world=world,
-        rank_lora=128,
-        grad_payload_mib=sum(p.numel() for p in params)
-        * (2 if args.grad_comm == "bf16" else 4)
-        / 2**20,
+        optimizer="CMuon + AdamW",
+        teacher_precision="bf16",
+        pp=2,
+        dp=dp,
+        sites=plain.sites,
+        stage_grad_mib=[
+            sum(p.numel() * p.element_size() for p in module.parameters()) / 2**20
+            for module in stages
+        ],
         eligible_conversations=counts,
         over_context={k: meta["per_source"] - v for k, v in counts.items()},
     )
@@ -378,34 +354,34 @@ def main():
             raise ValueError(
                 f"Prompt exceeds context with generation reserve. Increase --context. Rows {local}"
             )
-        opt.zero_grad(set_to_none=True)
-        # Reuse BF16 casts of the fixed FP32 adapters during autoregressive decode.
-        # Exit the autocast context before backprop to discard the detached cache.
-        with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=True):
-            responses = rollout(student, prompts, gen, device)
+        responses = rollout(student, prompts, gen, device)
         rollout_seconds = time.perf_counter() - started
+        samples = share_samples(
+            [
+                (
+                    p,
+                    response,
+                    conversation_denominator(local[j], counts) if not args.smoke else 1,
+                )
+                for j, (p, (response, _)) in enumerate(
+                    zip(prompts, responses, strict=True)
+                )
+            ],
+            pair,
+            device,
+            math.ceil(args.global_batch / world),
+            args.context,
+        )
+        samples = [
+            (ids, start, len(rows) / (2 * denom) if not args.smoke else 1.0)
+            for ids, start, denom in samples
+        ]
         policy.train()
         metrics = torch.zeros(6 + world, device=device)
         metrics[6 + rank] = rollout_seconds
-        for j, (p, (response, ended)) in enumerate(
-            zip(prompts, responses, strict=True)
-        ):
-            ids = torch.tensor([p + response], device=device)
-            with torch.no_grad():
-                targets = states(teacher, ids, len(p))
-            with policy.no_sync() if j + 1 < len(local) else nullcontext():
-                with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-                    loss = policy(ids, len(p), targets)
-                # Equal weight per conversation despite different numbers of turns.
-                weight = (
-                    objective_weight(local[j], counts, len(rows))
-                    if not args.smoke
-                    else 1.0
-                )
-                (loss * (world / n) * weight).backward()
-            del targets
-            metrics[0] += loss.detach()
-            metrics[5] += loss.detach() * weight
+        # Both stages contribute their share of each loss. Count tokens only once.
+        metrics[0], metrics[5] = pipeline(policy, target, samples, dp / n, pair, rank)
+        for response, ended in responses:
             metrics[1] += len(response)
             metrics[2] += int(not ended)
             metrics[3] += int(close in response)
@@ -417,10 +393,10 @@ def main():
                     ).strip()
                 )
             )
-        norm = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+        norm = clip_pair(params, pair)
         lr = args.lr * min(1.0, step / min(40, steps))
-        opt.param_groups[0]["lr"] = lr
-        opt.step()
+        opt.step(lr)
+        refresh(stages, pair, rank)
         dist.reduce(metrics, dst=0)
         if rank == 0:
             log = dict(
@@ -443,19 +419,21 @@ def main():
             if run:
                 run.log(log, step=step)
             if not args.smoke and args.save_every > 0 and step % args.save_every == 0:
-                save_adapter(student, args.out / f"step-{step}", STUDENT, REVISION)
+                save_model(student, tok, args.out / f"step-{step}")
     if args.smoke:
-        if not any(bool(m.b.weight.count_nonzero()) for _, _, m in plain.adapters):
-            raise RuntimeError("No adapter updates")
+        if torch.equal(before, opt.master[-1]):
+            raise RuntimeError(f"No update detected on stage {stage}")
+        verify_replicas(student, device, world)
+        print(
+            f"Rank {rank} peak allocated {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB",
+            flush=True,
+        )
         if rank == 0:
-            print("Two on-policy updates passed. No weights saved.")
+            print(
+                "Two full on-policy updates passed. All student weights match. No weights saved."
+            )
     elif rank == 0:
-        save_adapter(student, args.out / "adapter", STUDENT, REVISION)
-        merge(plain.adapters)
-        with TemporaryDirectory(dir=args.out) as tmp:
-            student.eval().save_pretrained(tmp)
-            tok.save_pretrained(tmp)
-            Path(tmp).rename(args.out / "merged")
+        save_model(student, tok, args.out / "final")
         if run:
             run.finish()
     dist.barrier(device_ids=[rank])

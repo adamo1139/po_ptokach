@@ -51,8 +51,9 @@ class Local:
     def __init__(self, model, batch_size=1, fused_adam=False, muon_weight_decay=0.01):
         self.muon_weight_decay = muon_weight_decay
         excluded = {
-            model.get_input_embeddings().weight,
-            model.get_output_embeddings().weight,
+            module.weight
+            for module in (model.get_input_embeddings(), model.get_output_embeddings())
+            if module is not None
         }
         self.matrices = [
             p for p in model.parameters() if p.ndim == 2 and p not in excluded

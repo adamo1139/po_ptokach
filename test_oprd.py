@@ -1,15 +1,19 @@
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from queue import Queue
+from unittest.mock import patch
+from copy import deepcopy
+from muloco import Local
+from oprd_pipeline import Stage, ResponseMSE, pipeline, clip_pair, refresh
 
 import torch
 from transformers import Lfm3ForCausalLM, Lfm3Config, GenerationConfig
 from train_oprd import (
-    Policy,
-    ResponseMSE,
     batches,
     eligible,
     objective_weight,
     rollout,
-    states,
     trim,
     SAMPLING,
 )
@@ -110,13 +114,9 @@ class OPRDTests(unittest.TestCase):
             bos_token_id=1,
             eos_token_id=2,
         )
+        torch.manual_seed(7)
         student = Lfm3ForCausalLM(cfg)
         teacher = Lfm3ForCausalLM(cfg).eval().requires_grad_(False)
-        student.activation_checkpointing_enable(
-            activation_checkpointing_kwargs={"use_reentrant": False}
-        )
-        policy = Policy(student)
-        opt = torch.optim.AdamW(policy.parameters(), lr=1e-3)
         gen = GenerationConfig(
             do_sample=True,
             use_cache=True,
@@ -125,30 +125,122 @@ class OPRDTests(unittest.TestCase):
             max_new_tokens=5,
             **SAMPLING,
         )
-        for _ in range(2):
-            out = rollout(student, [[1, 4], [1, 8, 7]], gen, "cpu")
-            policy.train()
-            ids = torch.tensor([[1, 4] + out[0][0]])
-            targets = states(teacher, ids, 2)
-            self.assertEqual(len(targets), 3)
-            self.assertTrue(all(x.shape == (ids.size(1) - 2, 32) for x in targets))
-            opt.zero_grad()
-            loss = policy(ids, 2, targets)
-            loss.backward()
-            self.assertTrue(all(p.grad is None for p in teacher.parameters()))
-            self.assertTrue(
-                all(p.grad is not None for p in student.parameters() if p.requires_grad)
+        prompts = [[1, 4], [1, 8, 7], [1, 2], [1, 6, 9, 10]]
+        out = rollout(student, prompts, gen, "cpu")
+        samples = [
+            (torch.tensor([p + r]), len(p), float(i + 1))
+            for i, (p, (r, _)) in enumerate(zip(prompts, out, strict=True))
+        ]
+
+        # Independent dense reference, using the original HF forward and hooks.
+        def reference(model, ids, start):
+            outputs = []
+            hooks = [
+                layer.register_forward_hook(
+                    lambda m, a, y: outputs.append(y[0, start:])
+                )
+                for layer in model.model.layers
+            ]
+            outputs.append(
+                model.model(ids, use_cache=False).last_hidden_state[0, start:]
             )
-            # Compare the checkpointed path with an ordinary full-precision
-            # stack of per-layer squared errors on the identical trajectory.
-            params = [p for p in student.parameters() if p.requires_grad]
-            student.eval()
-            outputs = states(student, ids, 2)
-            dense = (torch.stack(outputs) - torch.stack(targets)).square().mean()
-            torch.testing.assert_close(loss, dense)
-            for p, ref in zip(params, torch.autograd.grad(dense, params), strict=True):
-                torch.testing.assert_close(p.grad, ref, rtol=1e-4, atol=1e-5)
-            opt.step()
-            self.assertTrue(
-                any(m.b.weight.count_nonzero() for _, _, m in policy.adapters)
-            )
+            for hook in hooks:
+                hook.remove()
+            return torch.stack(outputs)
+
+        ref = deepcopy(student)
+        dense = sum(
+            (reference(ref, ids, i) - reference(teacher, ids, i)).square().mean() * w
+            for ids, i, w in samples
+        ) / len(samples)
+        dense.backward()
+        student.activation_checkpointing_enable(
+            activation_checkpointing_kwargs={"use_reentrant": False}
+        )
+        stages = [Stage(student, i).train() for i in range(2)]
+        targets = [Stage(teacher, i).eval() for i in range(2)]
+        self.assertEqual(
+            sum(len(list(s.parameters())) for s in stages),
+            len(list(student.parameters())),
+        )
+        # Run the real forward/backward schedule, emulating two devices on CPU.
+        wires = [Queue(), Queue()]
+
+        def broadcast(tensor, src, group):
+            if group == src:
+                wires[src].put(tensor.detach().clone())
+            else:
+                tensor.copy_(wires[src].get(timeout=8))
+
+        for s in stages:
+            s.no_sync = nullcontext
+        with (
+            patch("oprd_pipeline.dist.broadcast", broadcast),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            jobs = [
+                pool.submit(
+                    pipeline, stages[i], targets[i], samples, 1 / len(samples), i, i
+                )
+                for i in range(2)
+            ]
+            metrics = sum(job.result() for job in jobs)
+        torch.testing.assert_close(metrics[1] / len(samples), dense)
+        for p, q in zip(student.parameters(), ref.parameters(), strict=True):
+            self.assertIsNotNone(p.grad)
+            torch.testing.assert_close(p.grad, q.grad, rtol=1e-4, atol=1e-5)
+        self.assertTrue(all(p.grad is None for p in teacher.parameters()))
+
+    def test_split_cmuon(self):
+        from test_model import tiny
+
+        torch.manual_seed(42)
+        model = tiny(False).bfloat16()
+        baseline = deepcopy(model)
+        stages = [Stage(model, i) for i in range(2)]
+        for p, q in zip(model.parameters(), baseline.parameters(), strict=True):
+            p.grad = torch.randn_like(p)
+            q.grad = p.grad.clone()
+        opts = [
+            Local(s, batch_size=2, fused_adam=True, muon_weight_decay=0) for s in stages
+        ]
+        self.assertIn(
+            id(model.model.embed_tokens.weight), [id(p) for p in opts[0].other]
+        )
+        with patch("oprd_pipeline.dist.all_reduce"):
+            clip_pair(list(model.parameters()), None)
+            clip_pair(list(baseline.parameters()), None)
+        full = Local(baseline, batch_size=2, fused_adam=True, muon_weight_decay=0)
+        full.step(1e-4)
+        for opt in opts:
+            opt.step(1e-4)
+        for p, q in zip(model.parameters(), baseline.parameters(), strict=True):
+            torch.testing.assert_close(p, q)
+        self.assertTrue(all(p.grad is None for p in model.parameters()))
+        # Each peer starts with a stale, non-owned half.
+        peer = deepcopy(model)
+        other = [Stage(peer, i) for i in range(2)]
+        with torch.no_grad():
+            for s in (stages[1], other[0]):
+                for p in s.parameters():
+                    p.zero_()
+        wires = [Queue(), Queue()]
+
+        def broadcast(tensor, src, group):
+            if group == src:
+                wires[src].put(tensor.clone())
+            else:
+                tensor.copy_(wires[src].get(timeout=5))
+
+        with (
+            patch("oprd_pipeline.dist.broadcast", broadcast),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            jobs = [
+                pool.submit(refresh, modules, i, i)
+                for i, modules in enumerate((stages, other))
+            ]
+            for job in jobs:
+                job.result()
+        for p, q in zip(model.parameters(), peer.parameters(), strict=True):
+            torch.testing.assert_close(p, q)

@@ -1,66 +1,66 @@
-# OPRD-Vanilla on Rigga
+# Full LFM3 OPRD on Rigga
 
-The input is the completed bilingual collection in `data/opd-40k`. Earlier
-manifests may name a planned 24B teacher. The collector used no teacher.
-The trainer always loads LiquidAI/LFM3-1.7B and records its revision.
+Use the completed bilingual collection in `data/opd-40k`. Earlier manifests
+may name a planned 24B teacher. No teacher was used to collect these prompts.
+The launcher pins LiquidAI/LFM3-1.7B in `.cache/oprd-lfm3-teacher.sha`
+under the project root. Both the frozen teacher and the FTPO student use BF16.
 
 ```bash
 bash train_oprd.sh --smoke
 bash train_oprd.sh
 ```
 
-The launcher uses the training environment, all eight visible GPUs by default
-and one independent student and frozen teacher replica per GPU. Set
-`OPRD_GPUS=4,5,6,7` to select four devices. The first run pins the teacher
-commit in the project's `.cache/oprd-lfm3-teacher.sha`. INT8 uses bitsandbytes
-for teacher linear weights. Use `--teacher-precision bf16` to compare.
-The smoke run checks the dataset, then performs two updates with at most
-32 generated tokens per turn and saves nothing. It does not test peak memory.
+The smoke check scans the prompts, performs two full updates capped at
+32 generated tokens per turn, compares model hashes across all ranks and
+prints peak allocated memory. It saves nothing. Long rollouts can use more VRAM.
 
-## Objective and sampling
+## Parallelism
 
-Based on [OPRD equation 6](https://arxiv.org/abs/2606.06021), with all
-response positions selected. For every assistant turn, render its original
-history including previous reasoning, and sample once from the current
-student with the reasoning opener prefilled. The source answer for that turn
-is withheld. Each rank generates its local batch before the optimizer step.
-Both backbones read the identical unpadded student trajectory. Match the
-post-residual outputs of every decoder block at the generated token positions.
-Average squared differences over hidden dimensions, tokens and layers.
-The 512-token arithmetic chunks cover the entire response. Include a generated
-EOS. A capped sample contributes its actual tokens without an artificial EOS.
-No logit loss, forced closure or cached rollout reuse.
+Use one node with an even number of visible GPUs. The default pairs are
+(0,1), (2,3), (4,5), (6,7). Set `OPRD_GPUS` to change the order for PCIe
+locality. Each pair trains one replica. The first GPU owns the tied embedding
+and first 12 blocks. The second owns the remaining 12 blocks and final norm.
+Each GPU keeps only its teacher stage and optimizer state for its student stage.
+
+All eight GPUs generate independently from full student copies. Each pair
+exchanges token IDs once per step. Training pipelines one unpadded trajectory
+at a time, overlapping the next first-stage forward with second-stage work.
+The pair exchanges teacher and student boundary activations and the student
+boundary gradient. The pipeline drains before the last microbatch. DDP
+averages accumulated BF16 gradients across matching stages every step,
+then the pair clips the full gradient to norm 1 and runs CMuon and AdamW.
+The pair exchanges updated stage weights before the next rollout. This
+costs a complete student transfer across the pair per update and avoids
+inter-GPU traffic on each generated token. No periodic outer optimizer runs.
+
+## Objective
+
+Based on [OPRD equation 6](https://arxiv.org/abs/2606.06021). Each assistant
+turn is sampled once from the current student using original conversation
+history and reasoning prefill. The source answer for that turn is withheld.
+Both backbones read the identical student trajectory. Match all 24 post-residual
+outputs **plus the final normalized representation** so the output norm also
+receives gradients. Average squared differences over hidden dimensions,
+generated tokens and these 25 sites. No additional vector normalization,
+logit loss, forced closure or cached rollout reuse. The 512-token arithmetic
+chunks cover every generated position including any generated EOS.
 
 One shuffled pass visits every eligible turn. Each conversation has equal
 weight within its language, split among its turns. Each language receives
 half the total objective weight. Preflight excludes a whole conversation if
 any prompt plus the generation reserve exceeds `--context` (16,384 by default).
-The run report records exclusions. Increase context if needed before training.
-The default generation cap is 4,096 tokens. Generation uses Transformers
-and the sampler in `evaluation/sampling.json`.
+The run report records exclusions. The default generation cap is 4,096 tokens.
+Sampling follows `evaluation/sampling.json`.
 
-Default global batch 32, rank-128 LoRA, AdamW with zero weight decay, up to
-40 warmup steps to 1e-5 then constant LR. W&B logs unweighted per-turn MSE,
-length, cap rate, reasoning closure rate, nonempty final answer rate, gradient
-norm and LR. Use `--no-wandb` to disable. The default `runs/oprd-lfm3` holds
-the run report, adapter snapshots every 100 steps, a final adapter and
-`merged/` for inference. Snapshots contain weights only. Use a fresh
-`--out` for another run.
+## Optimization and outputs
 
-## Communication and diagnostics
-
-Each rank generates and scores locally. Preflight shares prompt lengths once.
-Within each shuffled global batch the scheduler distributes long prompts across
-ranks. DDP accumulates locally until the final backward on each rank, then
-averages LoRA gradients in buckets. The FP32 gradient payload is 413.5 MiB
-per update before collective overhead. Use `--grad-comm bf16` to reduce that
-to 206.75 MiB with rounding during communication. The optimizer still uses
-FP32 parameters. Only rank zero consumes the reduced metrics.
-
-Compare `rollout_min_s` and `rollout_max_s` with `step_seconds` and
-`generated_tok_s` on representative updates. Rollout times include prompt
-rendering. Their spread measures uneven work, not NCCL transfer time.
-`objective` includes the conversation and language weights used for backward.
-`mse` averages over turns without those weights. Following the
-[authors' Vanilla instructions](https://github.com/ShenzhiYang2000/OPRD),
-neither model's hidden vectors are L2-normalized before taking the MSE.
+Global batch 32 turns. CMuon updates the projection matrices in groups
+of two by default (`--muon-batch`). Fused AdamW updates the tied embedding,
+normalization and other remaining parameters. Both use zero weight decay,
+up to 40 warmup steps and a constant base LR of 1e-5 thereafter.
+The output directory defaults to `runs/oprd-full-lfm3`. It holds `oprd.json`,
+full Hugging Face model snapshots every 100 steps and `final/`. These are
+weights and tokenizer only. Allow about 3.46 GB per snapshot. Use
+`--save-every 0` for final export only. W&B logs weighted objective, unweighted
+turn MSE, length, cap rate, closure rate, nonempty answer rate, gradient norm,
+LR, throughput and rollout times. Use `--no-wandb` to disable.

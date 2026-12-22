@@ -11,9 +11,6 @@ export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 export CUDA_VISIBLE_DEVICES="${OPRD_GPUS:-${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}}"
 IFS=, read -ra gpus <<< "$CUDA_VISIBLE_DEVICES"
 mkdir -p "$TMPDIR" "$WANDB_DIR"
-if [[ " $* " != *" --teacher-precision bf16 "* && " $* " != *" --teacher-precision=bf16 "* ]]; then
-    python -c "import bitsandbytes" 2>/dev/null || uv pip install --only-binary=:all: --no-deps bitsandbytes
-fi
 # Pin the same teacher across the smoke check and training.
 pin="$root/.cache/oprd-lfm3-teacher.sha"
 if [[ ! -s "$pin" ]]; then
