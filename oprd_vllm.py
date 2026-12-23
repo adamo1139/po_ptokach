@@ -58,6 +58,16 @@ def embedding_digest(model):
     import torch
 
     weight = model.model.embed_tokens.weight.detach()
+    # vLLM can warn that ParallelLMHead received no standalone checkpoint
+    # weight. Verify the effective output projection after every smoke refresh.
+    head = model.lm_head.weight.detach()
+    vocab = model.config.vocab_size
+    if (
+        min(weight.size(0), head.size(0)) < vocab
+        or head.dtype != weight.dtype
+        or not torch.equal(head[:vocab], weight[:vocab])
+    ):
+        raise RuntimeError("LFM3 output head differs from tied input embeddings")
     rows = torch.cat([weight[:256], weight[124880:124912]])
     return hashlib.sha256(rows.cpu().contiguous().view(torch.uint8).numpy()).hexdigest()
 

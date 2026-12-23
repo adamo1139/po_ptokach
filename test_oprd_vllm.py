@@ -108,6 +108,19 @@ class RolloutTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "prompt"):
             self.run_step()
 
+    def test_stale_output_head_outside_digest_rows(self):
+        weight = torch.zeros(512, 2, dtype=torch.bfloat16)
+        model = SimpleNamespace(
+            config=SimpleNamespace(vocab_size=500),
+            model=SimpleNamespace(embed_tokens=SimpleNamespace(weight=weight)),
+            lm_head=SimpleNamespace(weight=weight.clone()),
+        )
+        model.lm_head.weight[500:] = 1  # vLLM padding is outside the vocabulary
+        embedding_digest(model)
+        weight[499] = 1
+        with self.assertRaisesRegex(RuntimeError, "output head"):
+            embedding_digest(model)
+
     def test_lfm3_ipc_uses_checkpoint_gate_names(self):
         student = Lfm3ForCausalLM(
             Lfm3Config(

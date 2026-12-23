@@ -35,7 +35,8 @@ worker through CUDA IPC. The worker wakes weights, loads them using the vLLM
 IPC weight transfer engine, wakes the KV cache and generates directly from
 prompt IDs. Prefix caching is disabled. The trainer receives raw token IDs
 after level-2 sleep releases worker weights and KV cache. Smoke mode compares
-selected embedding rows on every refresh. IPC requires compatible PyTorch
+selected embedding rows across processes and checks that all vocabulary rows
+of the output head match the input embeddings on every refresh. IPC requires compatible PyTorch
 builds and a shared local GPU. Expandable allocator segments are disabled
 on this path. A worker error stops the run.
 
