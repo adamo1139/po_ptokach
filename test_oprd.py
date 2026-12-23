@@ -278,22 +278,31 @@ class OPRDTests(unittest.TestCase):
 
         for s in stages:
             s.no_sync = nullcontext
-        with (
-            patch("oprd_pipeline.dist.broadcast", broadcast),
-            ThreadPoolExecutor(2) as pool,
-        ):
-            jobs = [
-                pool.submit(
-                    pipeline, stages[i], targets[i], samples, 1 / len(samples), i, i
-                )
-                for i in range(2)
-            ]
-            metrics = sum(job.result() for job in jobs)
-        torch.testing.assert_close(metrics[1] / len(samples), dense)
-        for p, q in zip(student.parameters(), ref.parameters(), strict=True):
-            self.assertIsNotNone(p.grad)
-            torch.testing.assert_close(p.grad, q.grad, rtol=1e-4, atol=1e-5)
-        self.assertTrue(all(p.grad is None for p in teacher.parameters()))
+        for budget in (16384, 0, samples[0][0].size(1) + samples[1][0].size(1) - 1):
+            student.zero_grad(set_to_none=True)
+            with (
+                patch("oprd_pipeline.dist.broadcast", broadcast),
+                ThreadPoolExecutor(2) as pool,
+            ):
+                jobs = [
+                    pool.submit(
+                        pipeline,
+                        stages[i],
+                        targets[i],
+                        samples,
+                        1 / len(samples),
+                        i,
+                        i,
+                        budget,
+                    )
+                    for i in range(2)
+                ]
+                metrics = sum(job.result() for job in jobs)
+            torch.testing.assert_close(metrics[1] / len(samples), dense)
+            for p, q in zip(student.parameters(), ref.parameters(), strict=True):
+                self.assertIsNotNone(p.grad)
+                torch.testing.assert_close(p.grad, q.grad, rtol=1e-4, atol=1e-5)
+            self.assertTrue(all(p.grad is None for p in teacher.parameters()))
 
     def test_split_cmuon(self):
         from test_model import tiny

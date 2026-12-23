@@ -55,7 +55,9 @@ Each GPU keeps only its teacher stage and optimizer state for its student stage.
 
 All eight GPUs generate independently from full student copies. Each pair
 exchanges token IDs once per step. Training pipelines one unpadded trajectory
-at a time, overlapping the next first-stage forward with second-stage work.
+at a time, overlapping the next first-stage forward with second-stage work only when
+the two trajectories together have at most 16,384 tokens. Longer trajectories
+run individually without truncation.
 The pair exchanges teacher and student boundary activations and the student
 boundary gradient. The pipeline drains before the last microbatch. DDP
 averages accumulated BF16 gradients across matching stages every step,
@@ -126,3 +128,13 @@ training. Both GPUs still train on all trajectories from their pair. CUDA
 IPC refresh and smoke verification run every step. Check memory again with
 `--smoke-tokens 4096` before training. Each launch prints the directory under
 `runs/oprd-logs` containing per-rank stdout and stderr, including worker errors.
+
+
+## Backward memory stress test
+
+Add `--smoke --stress-context` to the intended training command. Each pair
+replaces up to two adjacent training trajectories with repeated token IDs
+at the full context and response limits. The rollouts themselves stay short.
+This exercises backward memory after optimizer state allocation on step two.
+Ignore quality and throughput metrics for this synthetic test. No weights
+are saved.

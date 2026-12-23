@@ -328,6 +328,11 @@ def main():
     parser.add_argument("--seed", type=int, default=3407)
     parser.add_argument("--save-every", type=int, default=100)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument(
+        "--stress-context",
+        action="store_true",
+        help="Smoke only: exercise two consecutive maximum-length synthetic trajectories per pair",
+    )
     parser.add_argument("--smoke-tokens", type=int, default=32)
     parser.add_argument(
         "--rollout-backend", choices=("vllm", "vllm-resident", "hf"), default="vllm"
@@ -336,6 +341,10 @@ def main():
     parser.add_argument("--vllm-python", type=Path, default=Path(".serve/bin/python"))
     parser.add_argument("--no-wandb", action="store_true")
     args = parser.parse_args()
+    if args.stress_context and (not args.smoke or args.max_new_tokens < 2):
+        parser.error(
+            "--stress-context requires --smoke and at least two generated tokens"
+        )
     if args.epochs < 1:
         parser.error("--epochs must be positive")
     languages = ("en", "pl") if args.language == "both" else (args.language,)
@@ -384,6 +393,7 @@ def main():
     rows, counts, lengths = preflight(
         rows, files, tok, args.context - args.max_new_tokens, device, rank, world
     )
+    response_limit = args.max_new_tokens
     if args.smoke:
         if len(rows) < 2 * args.global_batch:
             raise ValueError(
@@ -537,6 +547,19 @@ def main():
             (ids, start, len(rows) / (len(counts) * denom) if not args.smoke else 1.0)
             for ids, start, denom in samples
         ]
+        if args.stress_context:
+            # Exercise the worst-case training shape after a normal short rollout.
+            # Replace existing samples so the optimizer and DDP schedules stay intact.
+            progress(
+                f"Synthetic stress test: {args.context} tokens, {response_limit} response positions"
+            )
+            first = max(0, len(samples) - 3)
+            for j in range(first, min(first + 2, len(samples))):
+                ids, _, weight = samples[j]
+                ids = ids.repeat(1, math.ceil(args.context / ids.size(1)))[
+                    :, : args.context
+                ].contiguous()
+                samples[j] = (ids, args.context - response_limit, weight)
         policy.train()
         metrics = torch.zeros(9 + world, device=device)
         if engine_times:

@@ -143,9 +143,10 @@ def share_samples(local, pair, device, capacity, context):
     ]
 
 
-def pipeline(policy, teacher, samples, scale, pair, rank):
+def pipeline(policy, teacher, samples, scale, pair, rank, overlap_tokens=16384):
     """Overlap stage 0's next forward with stage 1's forward/backward.
-    Drain before the last microbatch so DDP reduces exactly once per update.
+    Limit the combined length of two live graphs. Drain before the last
+    microbatch so DDP reduces exactly once per update.
     """
     first = rank - rank % 2
     stage = rank % 2
@@ -189,13 +190,22 @@ def pipeline(policy, teacher, samples, scale, pair, rank):
                     grad = receive(pending[0])
                 wire = torch.stack([output.detach(), boundary])
                 dist.broadcast(wire, src=first, group=pair)
+                del wire, boundary, targets
                 if pending is not None:
                     back((*pending, grad))
+                    del grad
                 pending = (output, loss)
-                if i >= len(samples) - 2:
+                # The peer is already sending this gradient. Receive it now
+                # if overlapping the next graph would exceed our token budget.
+                if (
+                    i >= len(samples) - 2
+                    or ids.size(1) + samples[i + 1][0].size(1) > overlap_tokens
+                ):
                     back((*pending, receive(output)))
                     pending = None
-            del targets, wire
+            if stage == 1:
+                del targets, wire, boundary
+            del output, loss, mse, x, y
     return metrics
 
 
