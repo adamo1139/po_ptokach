@@ -106,11 +106,28 @@ of two by default (`--muon-batch`). Fused AdamW updates the tied embedding,
 normalization and other remaining parameters. Both use zero weight decay,
 up to 15 warmup steps and a constant base LR of 1e-5 thereafter.
 The output directory defaults to `runs/oprd-full-lfm3`. It holds `oprd.json`,
-full Hugging Face model snapshots every 100 steps and `final/`. These are
+full Hugging Face model snapshots every 50 steps and `final/`. These are
 weights and tokenizer only. Allow about 3.46 GB per snapshot. Use
 `--save-every 0` for final export only. W&B logs weighted objective, unweighted
 turn MSE, length, cap rate, closure rate, nonempty answer rate, gradient norm,
 LR, throughput and rollout times. Use `--no-wandb` to disable.
+
+## Temporary recovery
+
+Every 10 updates the first pipeline pair writes a rolling checkpoint with
+both stages, CMuon and AdamW state, and the completed step. The trainer
+replaces `recovery.json` only after both new shards are flushed, then removes
+the old shards. Allow room for two copies during rotation. A successful
+`final/` export removes the rolling files. Use `--recovery-every 0` to disable
+rolling saves independently of permanent exports.
+
+After interruption, repeat the same command with `--resume` and the same
+`--out`. This requires a completed rolling checkpoint. The trainer checks
+the dataset and settings, restores the optimizer and weights, and continues
+at the next global step using the original shuffle and learning-rate schedule.
+Rollout sampling restarts with a step-dependent seed, so future responses may
+differ from an uninterrupted run. W&B starts a new run at the resumed step.
+Smoke tests never write recovery files.
 
 ## Diagnosing CUDA allocator failures
 

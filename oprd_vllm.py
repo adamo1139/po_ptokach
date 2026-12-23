@@ -248,7 +248,7 @@ def serve(conn):
     if not config["resident"]:
         engine.sleep(level=2)
     conn.send(("ok", vllm.__version__))
-    expected = 1
+    expected = config["first_step"]
     while True:
         try:
             step, weights, prompts, digest = conn.recv()

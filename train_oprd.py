@@ -19,6 +19,7 @@ from torch.distributed.elastic.multiprocessing.errors import record
 from torch.nn.parallel import DistributedDataParallel as DDP
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 
+import oprd_recovery as recovery
 from muloco import Local
 from oprd_pipeline import Stage, groups, pipeline, clip_pair, refresh, share_samples
 
@@ -327,7 +328,13 @@ def main():
     parser.add_argument("--context", type=int, default=16384)
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--seed", type=int, default=3407)
-    parser.add_argument("--save-every", type=int, default=100)
+    parser.add_argument("--save-every", type=int, default=50)
+    parser.add_argument("--recovery-every", type=int, default=10)
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from the rolling checkpoint in --out",
+    )
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument(
         "--stress-context",
@@ -372,7 +379,13 @@ def main():
         or args.lr <= 0
     ):
         parser.error("Invalid batch, token budget or learning rate")
-    if args.out.exists() and not args.smoke:
+    if args.recovery_every < 0 or (args.resume and args.smoke):
+        parser.error("Use a nonnegative recovery interval and resume only real runs")
+    if args.resume and (args.out / "final").exists():
+        raise FileExistsError(args.out / "final")
+    prior = recovery.checkpoint(args.out) if args.resume else None
+    start = prior["step"] if prior else 0
+    if args.out.exists() and not args.smoke and not prior:
         raise FileExistsError(args.out)
     limit = 4 * args.global_batch if args.smoke else None
     progress(
@@ -416,7 +429,8 @@ def main():
             dict(
                 student=STUDENT,
                 revision=REVISION,
-                seed=args.seed + rank,
+                seed=args.seed + rank + start * world,
+                first_step=start + 1,
                 context=args.context,
                 capacity=capacity,
                 resident=resident,
@@ -475,6 +489,7 @@ def main():
         vllm_version=version[0],
         rollout_workers=workers,
         steps=steps,
+        resumed_step=start,
         warmup_steps=min(WARMUP_STEPS, steps),
         steps_per_epoch=steps_per_epoch,
         turns_per_epoch=len(rows),
@@ -493,12 +508,23 @@ def main():
         over_context={k: indexed[k] - v for k, v in counts.items()},
     )
     report = json.loads(json.dumps(report, default=str))
+    if prior:
+        recovery.restore(args.out, prior, report, stage, plain, opt)
+        refresh(stages, pair, rank)
+        torch.manual_seed(args.seed + rank + start * world)
+        progress(f"Restored weights and optimizer after update {start}")
     run = None
     if rank == 0:
         print(json.dumps(report, indent=2), flush=True)
         if not args.smoke:
-            args.out.mkdir(parents=True)
-            (args.out / "oprd.json").write_text(json.dumps(report, indent=2))
+            if not prior:
+                args.out.mkdir(parents=True)
+                (args.out / "oprd.json").write_text(json.dumps(report, indent=2))
+            elif args.save_every > 0 and start % args.save_every == 0:
+                # A crash can land between rolling publication and HF export.
+                destination = args.out / f"step-{start}"
+                if not destination.exists():
+                    save_model(student, tok, destination)
             if not args.no_wandb:
                 import wandb
 
@@ -509,6 +535,8 @@ def main():
         ),
         1,
     ):
+        if step <= start:
+            continue
         started = time.perf_counter()
         if not active:
             local = []
@@ -622,8 +650,17 @@ def main():
             print(f"{step}/{steps}", log, flush=True)
             if run:
                 run.log(log, step=step)
-            if not args.smoke and args.save_every > 0 and step % args.save_every == 0:
-                save_model(student, tok, args.out / f"step-{step}")
+        if not args.smoke and args.recovery_every and step % args.recovery_every == 0:
+            recovery.save(args.out, step, report, rank, plain, opt)
+        if (
+            rank == 0
+            and not args.smoke
+            and args.save_every > 0
+            and step % args.save_every == 0
+        ):
+            destination = args.out / f"step-{step}"
+            if not destination.exists():
+                save_model(student, tok, destination)
     if engine is not None:
         engine.close()
     if args.smoke:
@@ -642,6 +679,7 @@ def main():
             )
     elif rank == 0:
         save_model(student, tok, args.out / "final")
+        recovery.clear(args.out)
         if run:
             run.finish()
     dist.barrier(device_ids=[rank])
