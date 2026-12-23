@@ -25,6 +25,7 @@ from oprd_pipeline import Stage, groups, pipeline, clip_pair, refresh, share_sam
 TEACHER = "LiquidAI/LFM3-1.7B"
 STUDENT = "RockTheBoat/loopy-pica-1.7B-SFT-FTPO-21-12-2026"
 REVISION = "d2e83abdf662c2df0b3a21e3de9ffadcd51f7ba3"
+WARMUP_STEPS = 15
 # Keep on-policy sampling independent of benchmark decoding settings.
 SAMPLING = dict(temperature=0.7, top_k=40, top_p=0.95, repetition_penalty=1.0)
 
@@ -474,6 +475,7 @@ def main():
         vllm_version=version[0],
         rollout_workers=workers,
         steps=steps,
+        warmup_steps=min(WARMUP_STEPS, steps),
         steps_per_epoch=steps_per_epoch,
         turns_per_epoch=len(rows),
         turns=len(rows) * epochs,
@@ -584,7 +586,7 @@ def main():
         if args.smoke or os.environ.get("OPRD_TRACE") == "1":
             progress("Clipping and optimizer step")
         norm = clip_pair(params, pair)
-        lr = args.lr * min(1.0, step / min(40, steps))
+        lr = args.lr * min(1.0, step / min(WARMUP_STEPS, steps))
         opt.step(lr)
         if args.smoke or os.environ.get("OPRD_TRACE") == "1":
             progress("Refreshing student replicas")

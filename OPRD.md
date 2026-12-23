@@ -104,7 +104,7 @@ Benchmark decoding remains separate in `evaluation/sampling.json`.
 Global batch 32 turns. CMuon updates the projection matrices in groups
 of two by default (`--muon-batch`). Fused AdamW updates the tied embedding,
 normalization and other remaining parameters. Both use zero weight decay,
-up to 40 warmup steps and a constant base LR of 1e-5 thereafter.
+up to 15 warmup steps and a constant base LR of 1e-5 thereafter.
 The output directory defaults to `runs/oprd-full-lfm3`. It holds `oprd.json`,
 full Hugging Face model snapshots every 100 steps and `final/`. These are
 weights and tokenizer only. Allow about 3.46 GB per snapshot. Use
