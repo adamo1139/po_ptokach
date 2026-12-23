@@ -20,6 +20,7 @@ def settings(report):
         "vllm_kv_mib",
         "cuda_graphs",
         "dflash2",
+        "dspark",
         "speculative_config",
         "resumed_step",
     }

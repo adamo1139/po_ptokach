@@ -348,20 +348,30 @@ def main():
     parser.add_argument(
         "--cuda-graphs", action="store_true", help="Capture vLLM decode graphs"
     )
-    parser.add_argument(
+    drafter = parser.add_mutually_exclusive_group()
+    drafter.add_argument(
+        "--dspark", type=Path, help="Local LFM3 DSpark snapshot (8 proposals)"
+    )
+    drafter.add_argument(
         "--dflash2", type=Path, help="Local vLLM-format LFM3 DFlash2 drafter directory"
     )
     parser.add_argument("--vllm-kv-mib", type=int, default=2048)
     parser.add_argument("--vllm-python", type=Path, default=Path(".serve/bin/python"))
     parser.add_argument("--no-wandb", action="store_true")
     args = parser.parse_args()
-    if args.rollout_backend == "hf" and (args.cuda_graphs or args.dflash2):
-        parser.error("--cuda-graphs and --dflash2 require vLLM")
+    if args.rollout_backend == "hf" and (
+        args.cuda_graphs or args.dflash2 or args.dspark
+    ):
+        parser.error("--cuda-graphs and speculative decoding require vLLM")
     spec = None
     if args.dflash2:
         from oprd_vllm import draft_options
 
         spec = draft_options(args.dflash2)
+    elif args.dspark:
+        from oprd_vllm import dspark_options
+
+        spec = dspark_options(args.dspark)
     if args.stress_context and (not args.smoke or args.max_new_tokens < 2):
         parser.error(
             "--stress-context requires --smoke and at least two generated tokens"

@@ -12,6 +12,7 @@ from transformers import Lfm3Config, Lfm3ForCausalLM
 
 from oprd_vllm import (
     draft_options,
+    dspark_options,
     engine_options,
     export_weights,
     generate,
@@ -104,6 +105,27 @@ class RolloutTests(unittest.TestCase):
             self.engine.get_metrics.side_effect = [counters(30, 8), counters(75, 16)]
             _, _, stats = self.run_step()
             self.assertEqual(stats[3:], (45, 8))
+            self.engine.sleep.assert_called_once_with(level=1)
+
+    def test_dspark_native_config(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                dspark_options(root)
+            (root / "model.safetensors").touch()
+            spec = dspark_options(root)
+            self.assertEqual(
+                spec, dict(model=str(root.resolve()), num_speculative_tokens=8)
+            )
+            self.config.update(speculative_config=spec, cuda_graphs=True, capacity=32)
+            opts = engine_options(self.config)
+            self.assertEqual(
+                opts["compilation_config"]["cudagraph_capture_sizes"][-1], 288
+            )
+            self.assertFalse(opts["disable_log_stats"])
+            self.engine.get_metrics.return_value = []
+            self.run_step()
             self.engine.sleep.assert_called_once_with(level=1)
 
     def test_two_fresh_batches(self):

@@ -37,6 +37,14 @@ def draft_options(path):
     return dict(method="dflash", model=str(root), num_speculative_tokens=block - 1)
 
 
+def dspark_options(path):
+    root = Path(path).resolve()
+    if not (root / "config.json").is_file() or not any(root.glob("*.safetensors")):
+        raise ValueError(f"Incomplete DSpark snapshot at {root}")
+    # vLLM infers the method from the published Speculators checkpoint.
+    return dict(model=str(root), num_speculative_tokens=8)
+
+
 def engine_options(config):
     options = dict(enforce_eager=not config["cuda_graphs"])
     spec = config.get("speculative_config")
@@ -295,8 +303,15 @@ def serve(conn):
     from vllm import LLM, SamplingParams
 
     config = conn.recv()
-    if config.get("speculative_config"):
+    spec = config.get("speculative_config")
+    if spec:
         from vllm.model_executor.models.lfm3 import Lfm3ForCausalLM
+
+        if spec.get("method") != "dflash" and not getattr(
+            Lfm3ForCausalLM, "supports_eagle3", False
+        ):
+            raise RuntimeError("DSpark requires native LFM3 EAGLE3 support (vLLM 0.35.0)")
+    if spec and spec.get("method") == "dflash":
         from oprd_eagle import enable_lfm3_capture
 
         path = Path(config["speculative_config"]["model"]) / "config.json"
