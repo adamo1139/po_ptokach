@@ -76,9 +76,21 @@ generated tokens and these 25 sites. No additional vector normalization,
 logit loss, forced closure or cached rollout reuse. The 512-token arithmetic
 chunks cover every generated position including any generated EOS.
 
-One shuffled pass visits every eligible turn. Each conversation has equal
-weight within its language, split among its turns. Each language receives
-half the total objective weight. Preflight excludes a whole conversation if
+By default both languages run for one epoch. Each epoch reshuffles all eligible
+turns and generates fresh responses. Smoke mode always runs two updates.
+For two English-only passes on Rigga, run
+
+```bash
+bash train_oprd.sh --language en --epochs 2 --out runs/oprd-en-2ep \
+  --max-new-tokens 8192 --context 24576 --rollout-backend vllm \
+  --global-batch 256 --vllm-kv-mib 4096 --save-every 50
+```
+
+Only selected language files are opened and verified. Warmup and checkpoint
+intervals use global steps across epochs.
+
+Each conversation has equal
+weight within its language, split among its turns. Selected languages share the total objective weight equally. Preflight excludes a whole conversation if
 any prompt plus the generation reserve exceeds `--context` (16,384 by default).
 The run report records exclusions. The default generation cap is 4,096 tokens.
 All rollout backends use temperature 0.7, top-k 40, top-p 0.95 and no

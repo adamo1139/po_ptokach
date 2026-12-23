@@ -79,7 +79,7 @@ def prefetch(teacher_revision):
         snapshot_download(**options)
 
 
-def index_data(root, verify=True, limit=None):
+def index_data(root, verify=True, limit=None, languages=("en", "pl")):
     meta = json.loads((root / "manifest.json").read_text())
     if (meta["student"], meta["student_revision"], meta["enable_thinking"]) != (
         STUDENT,
@@ -88,7 +88,7 @@ def index_data(root, verify=True, limit=None):
     ):
         raise ValueError("Expected reasoning-enabled FTPO collection")
     rows = []
-    for lang in ("en", "pl"):
+    for lang in languages:
         path = root / f"{lang}.jsonl"
         with path.open("rb") as f:
             if (
@@ -160,8 +160,8 @@ def eligible(rows, lengths, limit):
     }
     keep = [r for r in rows if r[:2] not in rejected]
     counts = Counter(lang for lang, _ in {r[:2] for r in keep})
-    if not counts["pl"] or not counts["en"]:
-        raise ValueError("No complete conversations left for one or both languages")
+    if not counts or set(counts) != {row[0] for row in rows}:
+        raise ValueError("No complete conversations left for a selected language")
     return keep, dict(counts)
 
 
@@ -208,7 +208,7 @@ def rollout(student, prompts, config, device):
 def objective_weight(row, counts, turns):
     # A uniform draw from turns, reweighted to equal mass per language,
     # then per conversation within that language, then per turn within it.
-    return turns / (2 * conversation_denominator(row, counts))
+    return turns / (len(counts) * conversation_denominator(row, counts))
 
 
 def conversation_denominator(row, counts):
@@ -248,6 +248,12 @@ def batches(rows, batch, world, rank, seed, lengths=None):
             slots[dest].append(row)
             loads[dest] += lengths[row]
         yield slots[rank], len(group)
+
+
+def epoch_batches(rows, batch, world, rank, seed, lengths, epochs):
+    for epoch in range(1, epochs + 1):
+        for local, n in batches(rows, batch, world, rank, seed + epoch - 1, lengths):
+            yield epoch, local, n
 
 
 def load_models(args, device, tok):
@@ -313,6 +319,8 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("runs/oprd-full-lfm3"))
     parser.add_argument("--teacher-revision", required=True)
     parser.add_argument("--muon-batch", type=int, default=2)
+    parser.add_argument("--language", choices=("both", "en", "pl"), default="both")
+    parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--global-batch", type=int, default=32)
     parser.add_argument("--max-new-tokens", type=int, default=4096)
     parser.add_argument("--context", type=int, default=16384)
@@ -328,6 +336,10 @@ def main():
     parser.add_argument("--vllm-python", type=Path, default=Path(".serve/bin/python"))
     parser.add_argument("--no-wandb", action="store_true")
     args = parser.parse_args()
+    if args.epochs < 1:
+        parser.error("--epochs must be positive")
+    languages = ("en", "pl") if args.language == "both" else (args.language,)
+    epochs = 1 if args.smoke else args.epochs
     rank = int(os.environ["LOCAL_RANK"])
     if int(os.environ["LOCAL_WORLD_SIZE"]) != int(os.environ["WORLD_SIZE"]):
         parser.error("Use a single node for local pipeline pairs")
@@ -358,14 +370,16 @@ def main():
         if args.smoke
         else "Indexing and verifying full dataset"
     )
-    rows, meta = index_data(args.data, verify=rank == 0 and not args.smoke, limit=limit)
+    rows, meta = index_data(
+        args.data, verify=rank == 0 and not args.smoke, limit=limit, languages=languages
+    )
     indexed = Counter(lang for lang, _ in {row[:2] for row in rows})
     torch.manual_seed(args.seed)
     progress("Loading student tokenizer")
     tok = AutoTokenizer.from_pretrained(
         STUDENT, revision=REVISION, local_files_only=True
     )
-    files = {lang: (args.data / f"{lang}.jsonl").open("rb") for lang in ("en", "pl")}
+    files = {lang: (args.data / f"{lang}.jsonl").open("rb") for lang in languages}
     progress("Checking prompt lengths and complete conversations")
     rows, counts, lengths = preflight(
         rows, files, tok, args.context - args.max_new_tokens, device, rank, world
@@ -438,7 +452,8 @@ def main():
         **SAMPLING,
     )
     close = tok.convert_tokens_to_ids("</think>")
-    steps = math.ceil(len(rows) / args.global_batch)
+    steps_per_epoch = math.ceil(len(rows) / args.global_batch)
+    steps = steps_per_epoch * epochs
     report = dict(
         vars(args),
         student=STUDENT,
@@ -449,7 +464,9 @@ def main():
         vllm_version=version[0],
         rollout_workers=workers,
         steps=steps,
-        turns=len(rows),
+        steps_per_epoch=steps_per_epoch,
+        turns_per_epoch=len(rows),
+        turns=len(rows) * epochs,
         world=world,
         optimizer="CMuon + AdamW",
         teacher_precision="bf16",
@@ -474,8 +491,11 @@ def main():
                 import wandb
 
                 run = wandb.init(project="loopy pica", job_type="oprd", config=report)
-    for step, (local, n) in enumerate(
-        batches(rows, args.global_batch, workers, worker_id, args.seed, lengths), 1
+    for step, (epoch, local, n) in enumerate(
+        epoch_batches(
+            rows, args.global_batch, workers, worker_id, args.seed, lengths, epochs
+        ),
+        1,
     ):
         started = time.perf_counter()
         if not active:
@@ -514,7 +534,7 @@ def main():
             args.context,
         )
         samples = [
-            (ids, start, len(rows) / (2 * denom) if not args.smoke else 1.0)
+            (ids, start, len(rows) / (len(counts) * denom) if not args.smoke else 1.0)
             for ids, start, denom in samples
         ]
         policy.train()
@@ -566,6 +586,7 @@ def main():
                 times = times[1::2]
             elapsed = time.perf_counter() - started
             log.update(
+                epoch=epoch,
                 grad_norm=norm.item(),
                 lr=lr,
                 step_seconds=elapsed,

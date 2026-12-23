@@ -19,6 +19,7 @@ from train_oprd import (
     index_data,
     prefetch,
     batches,
+    epoch_batches,
     eligible,
     objective_weight,
     rollout,
@@ -62,6 +63,49 @@ class OPRDTests(unittest.TestCase):
             self.assertEqual(len(index_data(root, False, limit=1)[0]), 4)
             with self.assertRaisesRegex(ValueError, "Bad checksum"):
                 index_data(root)
+
+    def test_two_english_passes_without_polish_file(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = "".join(
+                json.dumps(
+                    dict(
+                        language="en",
+                        messages=[{"role": "user"}, {"role": "assistant"}] * n,
+                        assistant_indices=list(range(1, 2 * n, 2)),
+                    )
+                )
+                + "\n"
+                for n in (1, 2, 1, 1, 1, 1, 1, 1, 1)
+            ).encode()
+            (root / "en.jsonl").write_bytes(data)
+            (root / "manifest.json").write_text(
+                json.dumps(
+                    dict(
+                        student=STUDENT,
+                        student_revision=REVISION,
+                        enable_thinking=True,
+                        per_source=9,
+                        en_stats={"sha256": hashlib.sha256(data).hexdigest()},
+                    )
+                )
+            )
+            rows, _ = index_data(root, languages=("en",))
+        rows, counts = eligible(rows, [3] * len(rows), 10)
+        self.assertEqual(counts, {"en": 9})
+        self.assertAlmostEqual(
+            sum(objective_weight(r, counts, len(rows)) for r in rows), len(rows)
+        )
+        seen = {1: [], 2: []}
+        for rank in range(2):
+            for epoch, local, n in epoch_batches(
+                rows, 6, 2, rank, 42, dict.fromkeys(rows, 3), 2
+            ):
+                self.assertEqual(n, 5)
+                seen[epoch].extend(local)
+        for order in seen.values():
+            self.assertCountEqual(order, rows)
+        self.assertNotEqual(seen[1], seen[2])
 
     def test_cached_launch(self):
         with TemporaryDirectory() as tmp:
