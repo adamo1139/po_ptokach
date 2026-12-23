@@ -91,7 +91,12 @@ def save(root, step, report, rank, model, opt):
 
 
 def restore(root, meta, report, stage, model, opt):
-    if meta["settings"] != settings(report) or meta["step"] > report["steps"]:
+    # Keep the rollout version in checkpoint metadata for provenance only.
+    saved = meta["settings"].copy()
+    current = settings(report)
+    saved.pop("vllm_version", None)
+    current.pop("vllm_version", None)
+    if saved != current or meta["step"] > report["steps"]:
         raise ValueError("Recovery settings or dataset mismatch")
     state = torch.load(
         shard(root, meta["slot"], stage),

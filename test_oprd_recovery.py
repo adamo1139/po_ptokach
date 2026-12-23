@@ -26,7 +26,9 @@ class RecoveryTests(unittest.TestCase):
                     p.grad = torch.randn_like(p)
                 opt.step(1e-5)
 
-        report = dict(steps=212, language="en", save_every=50, resume=False)
+        report = dict(
+            steps=212, language="en", save_every=50, resume=False, vllm_version="0.34.0"
+        )
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             stages = pair()
@@ -50,6 +52,7 @@ class RecoveryTests(unittest.TestCase):
                     dict(
                         report,
                         resume=True,
+                        vllm_version="0.35.0",
                         cuda_graphs=True,
                         dflash2=None,
                         speculative_config=None,
@@ -58,6 +61,7 @@ class RecoveryTests(unittest.TestCase):
                     s,
                     opt,
                 )
+            self.assertEqual(prior["settings"]["vllm_version"], "0.34.0")
             update(resumed)
             for (s, opt), (t, other) in zip(stages, resumed, strict=True):
                 torch.testing.assert_close(
