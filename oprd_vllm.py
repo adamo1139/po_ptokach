@@ -295,6 +295,13 @@ def serve(conn):
     from vllm import LLM, SamplingParams
 
     config = conn.recv()
+    if config.get("speculative_config"):
+        from vllm.model_executor.models.lfm3 import Lfm3ForCausalLM
+        from oprd_eagle import enable_lfm3_capture
+
+        path = Path(config["speculative_config"]["model"]) / "config.json"
+        draft = json.loads(path.read_text())["dflash_config"]
+        enable_lfm3_capture(Lfm3ForCausalLM, draft["target_layer_ids"])
     model = snapshot_download(
         config["student"], revision=config["revision"], local_files_only=True
     )
