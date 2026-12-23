@@ -81,7 +81,9 @@ weight within its language, split among its turns. Each language receives
 half the total objective weight. Preflight excludes a whole conversation if
 any prompt plus the generation reserve exceeds `--context` (16,384 by default).
 The run report records exclusions. The default generation cap is 4,096 tokens.
-Sampling follows `evaluation/sampling.json`.
+All rollout backends use temperature 0.7, top-k 40, top-p 0.95 and no
+repetition penalty (1.0). The run report and W&B config record this sampler.
+Benchmark decoding remains separate in `evaluation/sampling.json`.
 
 ## Optimization and outputs
 

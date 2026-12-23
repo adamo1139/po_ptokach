@@ -25,7 +25,8 @@ from oprd_pipeline import Stage, groups, pipeline, clip_pair, refresh, share_sam
 TEACHER = "LiquidAI/LFM3-1.7B"
 STUDENT = "RockTheBoat/loopy-pica-1.7B-SFT-FTPO-21-12-2026"
 REVISION = "d2e83abdf662c2df0b3a21e3de9ffadcd51f7ba3"
-SAMPLING = json.loads((Path(__file__).parent / "evaluation/sampling.json").read_text())
+# Keep on-policy sampling independent of benchmark decoding settings.
+SAMPLING = dict(temperature=0.7, top_k=40, top_p=0.95, repetition_penalty=1.0)
 
 
 def progress(message):

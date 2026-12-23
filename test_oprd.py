@@ -28,6 +28,15 @@ from train_oprd import (
 
 
 class OPRDTests(unittest.TestCase):
+    def test_rollout_sampler(self):
+        self.assertEqual(
+            SAMPLING,
+            dict(temperature=0.7, top_k=40, top_p=0.95, repetition_penalty=1.0),
+        )
+        self.assertEqual(
+            GenerationConfig(do_sample=True, **SAMPLING).repetition_penalty, 1.0
+        )
+
     def test_smoke_limits_complete_chains_only(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
