@@ -209,6 +209,17 @@ class Client:
                 self.proc.wait()
 
 
+def draft_counts(engine):
+    totals = [0, 0]
+    for metric in engine.get_metrics():
+        name = metric.name.removesuffix("_total")
+        if name == "vllm:spec_decode_num_draft_tokens":
+            totals[0] += metric.value
+        elif name == "vllm:spec_decode_num_accepted_tokens":
+            totals[1] += metric.value
+    return totals
+
+
 def generate(engine, params_cls, config, step, weights, prompts, digest):
     # The worker RPC interface avoids reliance on version-specific LLM wrappers.
     begin = time.perf_counter()
@@ -238,6 +249,7 @@ def generate(engine, params_cls, config, step, weights, prompts, digest):
         stop_token_ids=[config["eos"]],
         detokenize=False,
     )
+    before = draft_counts(engine) if config.get("speculative_config") else None
     phase("generating")
     results = engine.generate(
         [{"prompt_token_ids": p} for p in prompts], params, use_tqdm=False
@@ -258,12 +270,22 @@ def generate(engine, params_cls, config, step, weights, prompts, digest):
             )
         responses.append((ids, ids[-1] == config["eos"]))
     phase("generation complete")
+    counters = ()
+    if before is not None:
+        counters = tuple(
+            b - a for a, b in zip(before, draft_counts(engine), strict=True)
+        )
     done = time.perf_counter()
     sleep_engine(engine, config)
     return (
         step,
         responses,
-        (ready - begin, done - ready, 0.0 if resident else time.perf_counter() - done),
+        (
+            ready - begin,
+            done - ready,
+            0.0 if resident else time.perf_counter() - done,
+            *counters,
+        ),
     )
 
 

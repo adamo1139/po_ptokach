@@ -94,7 +94,16 @@ class RolloutTests(unittest.TestCase):
             self.assertEqual(
                 opts["compilation_config"]["cudagraph_capture_sizes"][-1], 512
             )
-            self.run_step()
+
+            def counters(draft, accepted):
+                return [
+                    SimpleNamespace(name="vllm:spec_decode_num_" + k, value=v)
+                    for k, v in (("draft_tokens", draft), ("accepted_tokens", accepted))
+                ]
+
+            self.engine.get_metrics.side_effect = [counters(30, 8), counters(75, 16)]
+            _, _, stats = self.run_step()
+            self.assertEqual(stats[3:], (45, 8))
             self.engine.sleep.assert_called_once_with(level=1)
 
     def test_two_fresh_batches(self):

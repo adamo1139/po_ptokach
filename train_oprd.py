@@ -607,9 +607,11 @@ def main():
                 ].contiguous()
                 samples[j] = (ids, args.context - response_limit, weight)
         policy.train()
-        metrics = torch.zeros(9 + world, device=device)
+        metrics = torch.zeros(11 + world, device=device)
         if engine_times:
-            metrics[6:9] = torch.tensor(engine_times, device=device)
+            metrics[6:9] = torch.tensor(engine_times[:3], device=device)
+            if spec:
+                metrics[-2:] = torch.tensor(engine_times[3:], device=device)
         metrics[9 + rank] = rollout_seconds
         # Both stages contribute their share of each loss. Count tokens only once.
         if args.smoke or os.environ.get("OPRD_TRACE") == "1":
@@ -650,7 +652,16 @@ def main():
                         (metrics[6:9] / workers).tolist(),
                     )
                 )
-            times = metrics[9:].tolist()
+            if spec:
+                proposed, accepted = metrics[-2:].tolist()
+                log.update(draft_tokens=proposed, draft_accepted=accepted)
+                if proposed:
+                    log["draft_acceptance"] = accepted / proposed
+                else:
+                    progress(
+                        "No speculative proposals reported. Check drafter activation and vLLM counters."
+                    )
+            times = metrics[9 : 9 + world].tolist()
             if resident:
                 times = times[1::2]
             elapsed = time.perf_counter() - started

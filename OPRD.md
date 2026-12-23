@@ -182,10 +182,26 @@ student receives trainer IPC updates. Nonresident workers use sleep level 1
 with a drafter so weights survive sleep, increasing CPU memory and PCIe traffic.
 Resident mode keeps both models loaded. This path requires GPU validation.
 
-LiquidAI's native lfm3_dflash2_draft checkpoint needs conversion before use.
-The CLI rejects the native format. A successful config check alone cannot
-verify target compatibility or acceptance rate. See the
-[LiquidAI model card](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2).
+Convert the official [LFM3 text drafter](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2)
+on CPU in the trainer environment. This only needs the native checkpoint and
+the LiquidAI target tokenizer. Local snapshots can be supplied with
+`--source` and `--target`. The output directory must be new.
+
+```bash
+.venv-train/bin/python convert_dflash2.py
+```
+
+The converter checks 81 tensor shapes, maps attention and MLP names, and sets
+interleaved RoPE. The target supplies embeddings and the output head. The
+mask ID comes from the target pad token per [LiquidAI's conversion notes](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF#conversion).
+The output uses vLLM's Qwen3-style drafter configuration. The student stays LFM3.
+
+On idle GPUs, add `--dflash2 data/lfm3-dflash2-vllm` to the graph smoke command
+above. The per-step `draft_tokens` and `draft_accepted` counters sum over engines.
+`draft_acceptance` is their accepted/proposed ratio when proposals were reported.
+Verify nonzero proposals and compare rollout times against graphs alone before
+enabling speculative decoding in training. Shape checks cannot establish
+numerical equivalence or speedup.
 
 Acceleration settings may change on `--resume` from the same output directory.
 Use the original backend and training arguments. Recovery restores both
