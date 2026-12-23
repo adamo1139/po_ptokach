@@ -1,4 +1,7 @@
+import json
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
@@ -7,7 +10,14 @@ from unittest.mock import Mock, call, patch
 import torch
 from transformers import Lfm3Config, Lfm3ForCausalLM
 
-from oprd_vllm import export_weights, generate, worker_env, embedding_digest
+from oprd_vllm import (
+    draft_options,
+    engine_options,
+    export_weights,
+    generate,
+    worker_env,
+    embedding_digest,
+)
 from train_oprd import SAMPLING, batches, rollout_layout
 
 
@@ -38,6 +48,54 @@ class RolloutTests(unittest.TestCase):
             self.prompts,
             "updated",
         )
+
+    def test_decode_graph_sizes(self):
+        cfg = dict(capacity=32, cuda_graphs=False)
+        self.assertEqual(engine_options(cfg), dict(enforce_eager=True))
+        cfg["cuda_graphs"] = True
+        options = engine_options(cfg)
+        self.assertFalse(options["enforce_eager"])
+        compile_cfg = options["compilation_config"]
+        self.assertEqual(compile_cfg["cudagraph_mode"], "FULL_DECODE_ONLY")
+        self.assertEqual(
+            compile_cfg["cudagraph_capture_sizes"], [1, 2, 4, 8, 16, 24, 32]
+        )
+
+    def test_dflash2_config_and_preserved_drafter(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config.json"
+            config.write_text(json.dumps(dict(model_type="lfm3_dflash2_draft")))
+            with self.assertRaisesRegex(ValueError, "Native LiquidAI"):
+                draft_options(root)
+            config.write_text(
+                json.dumps(
+                    dict(
+                        architectures=["DFlash2DraftModel"],
+                        dflash_config=dict(block_size=16),
+                    )
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "safetensors"):
+                draft_options(root)
+            (root / "model.safetensors").touch()
+            spec = draft_options(root)
+            self.assertEqual(
+                spec,
+                dict(
+                    method="dflash",
+                    model=str(root.resolve()),
+                    num_speculative_tokens=15,
+                ),
+            )
+            self.config.update(speculative_config=spec, cuda_graphs=True, capacity=32)
+            opts = engine_options(self.config)
+            self.assertEqual(opts["speculative_config"], spec)
+            self.assertEqual(
+                opts["compilation_config"]["cudagraph_capture_sizes"][-1], 512
+            )
+            self.run_step()
+            self.engine.sleep.assert_called_once_with(level=1)
 
     def test_two_fresh_batches(self):
         for step in (1, 2):

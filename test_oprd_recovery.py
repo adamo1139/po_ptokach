@@ -44,7 +44,20 @@ class RecoveryTests(unittest.TestCase):
                     root, prior, dict(report, language="pl"), 0, *resumed[0]
                 )
             for i, (s, opt) in enumerate(resumed):
-                recovery.restore(root, prior, dict(report, resume=True), i, s, opt)
+                recovery.restore(
+                    root,
+                    prior,
+                    dict(
+                        report,
+                        resume=True,
+                        cuda_graphs=True,
+                        dflash2=None,
+                        speculative_config=None,
+                    ),
+                    i,
+                    s,
+                    opt,
+                )
             update(resumed)
             for (s, opt), (t, other) in zip(stages, resumed, strict=True):
                 torch.testing.assert_close(

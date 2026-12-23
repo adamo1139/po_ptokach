@@ -155,3 +155,39 @@ at the full context and response limits. The rollouts themselves stay short.
 This exercises backward memory after optimizer state allocation on step two.
 Ignore quality and throughput metrics for this synthetic test. No weights
 are saved.
+
+## Experimental rollout acceleration
+
+The default remains eager vLLM. Add `--cuda-graphs` to capture uniform decode
+batches with FULL_DECODE_ONLY. The worker prints its configured capture sizes.
+Graph pools can consume extra GPU memory. Test two refreshes with the same
+engine count, capacity and cache as training on idle GPUs before switching.
+For example, after the current run releases the GPUs, run
+
+```bash
+bash train_oprd.sh --smoke --smoke-tokens 512 --cuda-graphs \
+  --language en --epochs 2 --max-new-tokens 8192 --context 24576 \
+  --rollout-backend vllm --global-batch 256 --vllm-kv-mib 4096
+```
+
+Compare with the same command without `--cuda-graphs`. The new `rollout_tok_s`
+divides all generated tokens by the longest worker rollout, including prompt
+preparation, weight refresh and sleep. `generated_tok_s` includes training too.
+Use the full 8192-token smoke cap to measure representative throughput.
+
+`--dflash2 /local/draft` takes a compatible vLLM DFlash2DraftModel directory
+for the target with config.json, block_size and safetensors. The integration
+uses vLLM's dflash method, with block size minus one draft tokens. Only the
+student receives trainer IPC updates. Nonresident workers use sleep level 1
+with a drafter so weights survive sleep, increasing CPU memory and PCIe traffic.
+Resident mode keeps both models loaded. This path requires GPU validation.
+
+LiquidAI's native lfm3_dflash2_draft checkpoint needs conversion before use.
+The CLI rejects the native format. A successful config check alone cannot
+verify target compatibility or acceptance rate. See the
+[LiquidAI model card](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2).
+
+Acceleration settings may change on `--resume` from the same output directory.
+Use the original backend and training arguments. Recovery restores both
+optimizer stages and the next batch, with fresh sampling. Existing processes
+must finish or exit before resuming on the same GPUs or output directory.

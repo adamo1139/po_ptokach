@@ -6,6 +6,7 @@ remains owned by the trainer until the receiver finishes the weight update.
 """
 
 import atexit
+import json
 from multiprocessing.connection import Connection
 import os
 from pathlib import Path
@@ -14,6 +15,54 @@ import subprocess
 import sys
 import time
 import traceback
+
+
+def draft_options(path):
+    """Read an offline vLLM-format DFlash2 checkpoint before starting CUDA."""
+    root = Path(path).resolve()
+    cfg = json.loads((root / "config.json").read_text())
+    if cfg.get("model_type") == "lfm3_dflash2_draft":
+        raise ValueError(
+            "Native LiquidAI lfm3_dflash2_draft needs conversion to a vLLM "
+            "DFlash2DraftModel checkpoint. Renaming the architecture is insufficient."
+        )
+    if "DFlash2DraftModel" not in cfg.get("architectures", []):
+        raise ValueError("Expected a vLLM DFlash2DraftModel checkpoint")
+    draft = cfg.get("dflash_config") or {}
+    block = draft.get("block_size", cfg.get("block_size"))
+    if not isinstance(block, int) or block < 2:
+        raise ValueError("Missing or invalid DFlash2 block_size")
+    if not list(root.glob("*.safetensors")):
+        raise ValueError("Missing DFlash2 safetensors")
+    return dict(method="dflash", model=str(root), num_speculative_tokens=block - 1)
+
+
+def engine_options(config):
+    options = dict(enforce_eager=not config["cuda_graphs"])
+    spec = config.get("speculative_config")
+    width = 1
+    if spec:
+        options["speculative_config"] = spec
+        options["disable_log_stats"] = False
+        width += spec["num_speculative_tokens"]
+    if config["cuda_graphs"]:
+        # Bound capture memory; sizes count query tokens, including draft verification.
+        capacity = config["capacity"]
+        sizes = sorted(
+            {capacity, *(n for n in (1, 2, 4, 8, 16, 24, 32, 48, 64) if n < capacity)}
+        )
+        options["compilation_config"] = dict(
+            mode=0,
+            cudagraph_mode="FULL_DECODE_ONLY",
+            cudagraph_capture_sizes=[width * n for n in sizes],
+        )
+    return options
+
+
+def sleep_engine(engine, config):
+    # Level 2 discards all weights. Only the student is refreshed via IPC.
+    if not config.get("resident"):
+        engine.sleep(level=1 if config.get("speculative_config") else 2)
 
 
 def worker_env(rank):
@@ -210,8 +259,7 @@ def generate(engine, params_cls, config, step, weights, prompts, digest):
         responses.append((ids, ids[-1] == config["eos"]))
     phase("generation complete")
     done = time.perf_counter()
-    if not resident:
-        engine.sleep(level=2)
+    sleep_engine(engine, config)
     return (
         step,
         responses,
@@ -234,7 +282,7 @@ def serve(conn):
         tensor_parallel_size=1,
         generation_config="vllm",
         seed=config["seed"],
-        enforce_eager=True,
+        **engine_options(config),
         enable_sleep_mode=not config["resident"],
         enable_prefix_caching=False,
         max_model_len=config["context"],
@@ -244,9 +292,19 @@ def serve(conn):
         kv_cache_memory_bytes=config["kv_mib"] * 2**20,
         weight_transfer_config={"backend": "ipc"},
     )
+    if config["cuda_graphs"]:
+        cc = engine.llm_engine.vllm_config.compilation_config
+        print(
+            f"vLLM graph mode {cc.cudagraph_mode}, capture sizes {cc.cudagraph_capture_sizes}",
+            flush=True,
+        )
+        if (
+            not cc.cudagraph_capture_sizes
+            or str(cc.cudagraph_mode).split(".")[-1] == "NONE"
+        ):
+            raise RuntimeError("vLLM disabled requested CUDA graphs")
     engine.collective_rpc("init_weight_transfer_engine", kwargs={"init_info": {}})
-    if not config["resident"]:
-        engine.sleep(level=2)
+    sleep_engine(engine, config)
     conn.send(("ok", vllm.__version__))
     expected = config["first_step"]
     while True:

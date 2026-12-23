@@ -345,10 +345,23 @@ def main():
     parser.add_argument(
         "--rollout-backend", choices=("vllm", "vllm-resident", "hf"), default="vllm"
     )
+    parser.add_argument(
+        "--cuda-graphs", action="store_true", help="Capture vLLM decode graphs"
+    )
+    parser.add_argument(
+        "--dflash2", type=Path, help="Local vLLM-format LFM3 DFlash2 drafter directory"
+    )
     parser.add_argument("--vllm-kv-mib", type=int, default=2048)
     parser.add_argument("--vllm-python", type=Path, default=Path(".serve/bin/python"))
     parser.add_argument("--no-wandb", action="store_true")
     args = parser.parse_args()
+    if args.rollout_backend == "hf" and (args.cuda_graphs or args.dflash2):
+        parser.error("--cuda-graphs and --dflash2 require vLLM")
+    spec = None
+    if args.dflash2:
+        from oprd_vllm import draft_options
+
+        spec = draft_options(args.dflash2)
     if args.stress_context and (not args.smoke or args.max_new_tokens < 2):
         parser.error(
             "--stress-context requires --smoke and at least two generated tokens"
@@ -435,6 +448,8 @@ def main():
                 capacity=capacity,
                 resident=resident,
                 kv_mib=args.vllm_kv_mib,
+                cuda_graphs=args.cuda_graphs,
+                speculative_config=spec,
                 verify=args.smoke,
                 sampler=SAMPLING,
                 max_tokens=args.max_new_tokens,
@@ -486,6 +501,7 @@ def main():
         teacher=TEACHER,
         dataset={k: v for k, v in meta.items() if not k.startswith("teacher")},
         sampler=SAMPLING,
+        speculative_config=spec,
         vllm_version=version[0],
         rollout_workers=workers,
         steps=steps,
@@ -644,6 +660,7 @@ def main():
                 lr=lr,
                 step_seconds=elapsed,
                 generated_tok_s=n * log["mean_tokens"] / elapsed,
+                rollout_tok_s=n * log["mean_tokens"] / max(times),
                 rollout_max_s=max(times),
                 rollout_min_s=min(times),
             )

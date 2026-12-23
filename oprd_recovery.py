@@ -18,6 +18,9 @@ def settings(report):
         "no_wandb",
         "vllm_python",
         "vllm_kv_mib",
+        "cuda_graphs",
+        "dflash2",
+        "speculative_config",
         "resumed_step",
     }
     return {k: v for k, v in report.items() if k not in ignore}
